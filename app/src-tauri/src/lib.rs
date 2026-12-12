@@ -283,8 +283,26 @@ struct ImportResult {
     errors: Vec<String>,
 }
 
+/// Panels pick the format by User-Agent: some answer a client name like
+/// v2rayN with a full Xray JSON config instead of links, while others only
+/// serve known clients. Ask as Pol first, then as v2rayN, and keep the first
+/// answer that has links in it.
 async fn fetch_sub(url: &str, proxy_port: Option<u16>) -> Result<(String, Option<String>), String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(UA);
+    let mut first: Option<Result<(String, Option<String>), String>> = None;
+    for ua in [concat!("Pol/", env!("CARGO_PKG_VERSION")), UA] {
+        let r = fetch_sub_as(url, proxy_port, ua).await;
+        if let Ok((body, _)) = &r {
+            if !links::subscription_lines(body).is_empty() {
+                return r;
+            }
+        }
+        first.get_or_insert(r);
+    }
+    first.unwrap()
+}
+
+async fn fetch_sub_as(url: &str, proxy_port: Option<u16>, ua: &str) -> Result<(String, Option<String>), String> {
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(ua);
     b = match proxy_port {
         Some(p) => b.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).map_err(|e| e.to_string())?),
         None => b.no_proxy(),
@@ -1141,4 +1159,19 @@ pub fn run() {
                 do_disconnect(app);
             }
         });
+}
+
+#[cfg(test)]
+mod sub_live {
+    /// POL_SUB_URL=<url> cargo test --lib sub_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn fetch_real_subscription() {
+        let url = std::env::var("POL_SUB_URL").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (body, info) = rt.block_on(super::fetch_sub(&url, None)).unwrap();
+        let n = crate::links::subscription_lines(&body).iter().filter(|l| crate::links::parse_link(l).is_ok()).count();
+        eprintln!("parsed={n} userinfo={}", info.is_some());
+        assert!(n > 0);
+    }
 }

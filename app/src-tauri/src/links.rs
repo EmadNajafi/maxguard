@@ -681,4 +681,24 @@ mod tests {
         assert_eq!(subscription_lines(&enc).len(), 2);
         assert_eq!(subscription_lines(body).len(), 2);
     }
+
+    #[test]
+    fn subscription_json_config_has_no_links() {
+        // What some panels send to a v2rayN User-Agent: Pol must then ask again.
+        let body = r#"[{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks","port":10808,"protocol":"socks"}],"outbounds":[{"protocol":"shadowsocks"}]}]"#;
+        assert!(subscription_lines(body).is_empty());
+    }
+
+    #[test]
+    fn ss_2022_padded_userinfo() {
+        let ui = base64::engine::general_purpose::STANDARD.encode("2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==");
+        let body = base64::engine::general_purpose::STANDARD.encode(format!("ss://{ui}@1.2.3.4:7442#%F0%9F%87%A9%F0%9F%87%AA%20Nodelay
+"));
+        let lines = subscription_lines(&body);
+        let p = parse_link(&lines[0]).unwrap();
+        assert_eq!(p.outbound["method"], "2022-blake3-aes-128-gcm");
+        assert_eq!(p.outbound["password"], "AAAAAAAAAAAAAAAAAAAAAA==");
+        assert_eq!(p.name, "🇩🇪 Nodelay");
+    }
 }
+
