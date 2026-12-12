@@ -1,0 +1,11 @@
+# downloads and build output
+vendor/
+installer/
+target/
+app/node_modules/
+app/dist/
+app/.claude/
+.claude/
+
+# sing-box binary is downloaded by scripts/fetch-sing-box.ps1 (too large for git)
+app/src-tauri/resources/sing-box.exe

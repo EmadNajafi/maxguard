@@ -1,0 +1,34 @@
+// Browser-only preview with fake data (never used inside the real app).
+import { mockIPC } from "@tauri-apps/api/mocks";
+
+const countries = [
+  { code: "NL", lat: 52.2, lon: 5.3, fa: "هلند" }, { code: "DE", lat: 51, lon: 10, fa: "آلمان" },
+  { code: "FI", lat: 61.9, lon: 25.7, fa: "فنلاند" }, { code: "US", lat: 39, lon: -98, fa: "آمریکا" },
+  { code: "TR", lat: 39, lon: 35, fa: "ترکیه" }, { code: "IR", lat: 35.7, lon: 51.4, fa: "ایران" },
+];
+const snap: any = {
+  phase: new URLSearchParams(location.search).get("phase") ?? "off", error: null, selected: "a", connected_id: "a",
+  connected_at: Math.floor(Date.now() / 1000) - 83, elevated: false,
+  home: { ip: "5.120.44.17", country: "IR", lat: 35.7, lon: 51.4 },
+  exit: { ip: "185.107.56.23", country: "NL" },
+  settings: { mode: "proxy", bypass_iran: true, tls_fragment: false, remote_dns: "cloudflare", mixed_port: 10820, allow_lan: false, auto_connect: false },
+  subs: [{ id: "s1", name: "سرویس من", url: "https://x", updated_at: Math.floor(Date.now() / 1000) - 3600, upload: 2e9, download: 18e9, total: 50e9, expire: Math.floor(Date.now() / 1000) + 86400 * 12 }],
+  profiles: [
+    { id: "a", name: "🇳🇱 Netherlands-1", protocol: "Hysteria2", server: "nl1.example.com", port: 443, country: "NL", sub_id: "s1", delay: 182 },
+    { id: "b", name: "🇳🇱 Netherlands-2", protocol: "VLESS", server: "nl2.example.com", port: 443, country: "NL", sub_id: "s1", delay: 240 },
+    { id: "c", name: "🇩🇪 Germany Reality", protocol: "VLESS", server: "de.example.com", port: 443, country: "DE", sub_id: "s1", delay: 310 },
+    { id: "d", name: "Finland TUIC", protocol: "TUIC", server: "fi.example.com", port: 443, country: "FI", sub_id: "s1", delay: 520 },
+    { id: "e", name: "US Trojan", protocol: "Trojan", server: "us.example.com", port: 443, country: "US", sub_id: "s1", delay: 1290 },
+    { id: "f", name: "ترکیه شخصی", protocol: "Shadowsocks", server: "1.2.3.4", port: 8388, country: "TR", sub_id: null, delay: -1 },
+  ],
+  countries,
+};
+export function installMock() {
+  mockIPC((cmd, args: any) => {
+    if (cmd === "get_snapshot") return snap;
+    if (cmd === "get_logs") return ["+0330 2026-12-12 19:40:01 INFO router: updated default interface Ethernet", "+0330 2026-12-12 19:40:01 INFO inbound/mixed[mixed-in]: tcp server started at 127.0.0.1:10820", "+0330 2026-12-12 19:40:01 INFO sing-box started (0.31s)"];
+    if (cmd === "select_profile") { snap.selected = args.id; return null; }
+    if (cmd === "plugin:autostart|is_enabled") return false;
+    return null;
+  }, { shouldMockEvents: true });
+}

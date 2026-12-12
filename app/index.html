@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>پل</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"></path></svg>
+          <span>پل</span>
+        </div>
+        <nav class="tabs" id="tabs">
+          <button data-view="home" class="active">خانه</button>
+          <button data-view="servers">سرورها</button>
+          <button data-view="settings">تنظیمات</button>
+          <button data-view="logs">گزارش</button>
+        </nav>
+        <div class="ipbox" id="ipbox"></div>
+      </header>
+
+      <section class="view" id="view-home">
+        <div class="mapwrap" id="mapwrap">
+          <svg id="map" viewBox="0 0 1440 550" preserveAspectRatio="xMidYMid meet" aria-label="نقشه سرورها"></svg>
+        </div>
+        <div class="panel">
+          <div class="panel-row">
+            <div class="status">
+              <div class="status-title" id="statusTitle">محافظت نشده</div>
+              <div class="status-sub" id="statusSub"></div>
+            </div>
+            <div class="stats" dir="ltr">
+              <div><span>PING</span><b id="stPing">—</b></div>
+              <div><span>DOWN</span><b id="stDown">—</b></div>
+              <div><span>UP</span><b id="stUp">—</b></div>
+              <div><span>USED</span><b id="stTotal">—</b></div>
+              <div><span>TIME</span><b id="stTime">00:00</b></div>
+            </div>
+            <button class="connect" id="connectBtn">اتصال</button>
+          </div>
+          <div class="chips" id="chips"></div>
+        </div>
+      </section>
+
+      <section class="view hidden" id="view-servers">
+        <div class="toolbar">
+          <button class="primary" id="btnAdd">افزودن کانفیگ یا ساب</button>
+          <button id="btnPaste">از کلیپ‌بورد</button>
+          <label class="filebtn">QR از تصویر<input type="file" id="qrFile" accept="image/*" hidden /></label>
+          <span class="grow"></span>
+          <button id="btnTestAll">تست پینگ همه</button>
+          <button id="btnUpdateSubs">به‌روزرسانی ساب‌ها</button>
+        </div>
+        <div class="addbox hidden" id="addBox">
+          <textarea id="addText" rows="4" dir="ltr" placeholder="vless://...   یا   https://sub.example.com/..."></textarea>
+          <div class="addbox-actions">
+            <button class="primary" id="btnAddGo">افزودن</button>
+            <button id="btnAddCancel">انصراف</button>
+            <span class="muted">چند لینک را می‌توانی هر کدام در یک خط بگذاری.</span>
+          </div>
+        </div>
+        <div class="serverlist" id="serverList"></div>
+      </section>
+
+      <section class="view hidden" id="view-settings">
+        <div class="settings" id="settingsBox"></div>
+      </section>
+
+      <section class="view hidden" id="view-logs">
+        <div class="toolbar">
+          <span class="muted">آخرین پیام‌های هسته sing-box</span>
+          <span class="grow"></span>
+          <button id="btnCopyLogs">کپی</button>
+          <button id="btnClearLogs">پاک کردن نما</button>
+        </div>
+        <pre class="logs" id="logs" dir="ltr"></pre>
+      </section>
+
+      <div class="toast hidden" id="toast" role="status"></div>
+      <div class="modal hidden" id="modal"></div>
+    </div>
+  </body>
+</html>

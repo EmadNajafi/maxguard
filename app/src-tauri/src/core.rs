@@ -1,0 +1,296 @@
+//! Running the sing-box core and talking to its clash API.
+
+use crate::winsys::Job;
+use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub struct Core {
+    pub child: Child,
+    _job: Option<Job>,
+    pub clash_port: u16,
+    pub secret: String,
+}
+
+impl Core {
+    pub fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(19090)
+}
+
+pub fn port_in_use(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+pub fn random_secret() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Validates a config with `sing-box check`. Returns the error text on failure.
+pub fn check(exe: &Path, config: &Path, workdir: &Path) -> Result<(), String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["check", "-c"]).arg(config).arg("-D").arg(workdir);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().map_err(|e| format!("اجرای هسته ممکن نشد: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let mut s = String::from_utf8_lossy(&out.stderr).into_owned();
+        s.push_str(&String::from_utf8_lossy(&out.stdout));
+        Err(clean_ansi(s.trim()))
+    }
+}
+
+pub fn clean_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn spawn(
+    exe: &Path,
+    config: &Path,
+    workdir: &Path,
+    clash_port: u16,
+    secret: String,
+    on_line: impl Fn(String) + Send + Sync + Clone + 'static,
+) -> Result<Core, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["run", "--disable-color", "-c"])
+        .arg(config)
+        .arg("-D")
+        .arg(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().map_err(|e| format!("اجرای هسته ممکن نشد: {e}"))?;
+    let job = Job::new();
+    if let Some(j) = &job {
+        j.assign(&child);
+    }
+    for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>)]
+        .into_iter()
+        .flatten()
+    {
+        let cb = on_line.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                cb(clean_ansi(&line));
+            }
+        });
+    }
+    Ok(Core { child, _job: job, clash_port, secret })
+}
+
+pub fn http() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(12)).build().unwrap()
+}
+
+/// Waits until the clash API answers, or the process dies.
+pub async fn wait_ready(core: &std::sync::Mutex<Option<Core>>, port: u16, secret: &str) -> Result<(), String> {
+    let client = http();
+    let start = Instant::now();
+    loop {
+        {
+            let mut g = core.lock().unwrap();
+            if !g.as_mut().map(|c| c.alive()).unwrap_or(false) {
+                return Err("هسته بلافاصله بسته شد".into());
+            }
+        }
+        let r = client
+            .get(format!("http://127.0.0.1:{port}/version"))
+            .bearer_auth(secret)
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await;
+        if matches!(r, Ok(ref resp) if resp.status().is_success()) {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            return Err("هسته در زمان مقرر آماده نشد".into());
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+pub async fn traffic_totals(port: u16, secret: &str) -> Option<(u64, u64)> {
+    let v: Value = http()
+        .get(format!("http://127.0.0.1:{port}/connections"))
+        .bearer_auth(secret)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    Some((v["uploadTotal"].as_u64().unwrap_or(0), v["downloadTotal"].as_u64().unwrap_or(0)))
+}
+
+pub const TEST_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// Real delay (ms) through one outbound, or None on failure.
+pub async fn delay(client: &reqwest::Client, port: u16, secret: &str, tag: &str) -> Option<u32> {
+    let url = format!(
+        "http://127.0.0.1:{port}/proxies/{}/delay?timeout=6000&url={}",
+        urlencoding::encode(tag),
+        urlencoding::encode(TEST_URL)
+    );
+    let v: Value = client.get(url).bearer_auth(secret).timeout(Duration::from_secs(8)).send().await.ok()?.json().await.ok()?;
+    v["delay"].as_u64().filter(|d| *d > 0).map(|d| d as u32)
+}
+
+/// Live end-to-end test: a local sing-box server, our client config for each
+/// protocol, and a real HTTP request through the tunnel.
+/// Run with: cargo test --lib live_ -- --ignored --nocapture
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::config::{build, Mode, RulePaths, Settings};
+    use crate::links::parse_link;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    fn res() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
+    }
+
+    fn http_target() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut s = s;
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npol-ok");
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    #[ignore]
+    fn live_all_protocols() {
+        let exe = res().join("sing-box.exe");
+        let dir = std::env::temp_dir().join("pol-live-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Self-signed certificate for the TLS-based inbounds.
+        let out = Command::new(&exe).args(["generate", "tls-keypair", "localhost"]).output().unwrap();
+        let pem = String::from_utf8_lossy(&out.stdout).to_string();
+        let key_end = pem.find("-----END PRIVATE KEY-----").unwrap() + "-----END PRIVATE KEY-----".len();
+        std::fs::write(dir.join("key.pem"), &pem[..key_end]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pem[key_end..].trim()).unwrap();
+        let tls = json!({"enabled": true, "certificate_path": dir.join("cert.pem"), "key_path": dir.join("key.pem")});
+        let uuid = "0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e";
+        let server = json!({
+            "log": {"level": "warn"},
+            "inbounds": [
+                {"type": "trojan", "listen": "127.0.0.1", "listen_port": 21001, "users": [{"password": "pw"}], "tls": tls},
+                {"type": "shadowsocks", "listen": "127.0.0.1", "listen_port": 21002, "method": "chacha20-ietf-poly1305", "password": "secret"},
+                {"type": "vless", "listen": "127.0.0.1", "listen_port": 21003, "users": [{"uuid": uuid}], "transport": {"type": "ws", "path": "/ws"}},
+                {"type": "vmess", "listen": "127.0.0.1", "listen_port": 21004, "users": [{"uuid": uuid, "alterId": 0}]},
+                {"type": "hysteria2", "listen": "127.0.0.1", "listen_port": 21005, "users": [{"password": "pw"}], "tls": tls},
+                {"type": "tuic", "listen": "127.0.0.1", "listen_port": 21006, "users": [{"uuid": uuid, "password": "pw"}], "tls": {"enabled": true, "certificate_path": dir.join("cert.pem"), "key_path": dir.join("key.pem"), "alpn": ["h3"]}},
+                {"type": "vless", "listen": "127.0.0.1", "listen_port": 21007, "users": [{"uuid": uuid}], "transport": {"type": "grpc", "service_name": "svc"}, "tls": tls}
+            ],
+            "outbounds": [{"type": "direct"}]
+        });
+        let spath = dir.join("server.json");
+        std::fs::write(&spath, serde_json::to_vec_pretty(&server).unwrap()).unwrap();
+        let srv = Mutex::new(Some(spawn(&exe, &spath, &dir, 0, String::new(), |l| eprintln!("[server] {l}")).unwrap()));
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(srv.lock().unwrap().as_mut().unwrap().alive(), "server died");
+
+        let target = http_target();
+        let vmess_json = format!(r#"{{"ps":"vm","add":"127.0.0.1","port":"21004","id":"{uuid}","aid":"0","net":"tcp","tls":""}}"#);
+        use base64::Engine;
+        let links = vec![
+            "trojan://pw@127.0.0.1:21001?sni=localhost&allowInsecure=1#trojan".to_string(),
+            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpzZWNyZXQ@127.0.0.1:21002#ss".to_string(),
+            format!("vless://{uuid}@127.0.0.1:21003?security=none&type=ws&path=%2Fws#vless-ws"),
+            format!("vmess://{}", base64::engine::general_purpose::STANDARD.encode(vmess_json)),
+            "hy2://pw@127.0.0.1:21005?sni=localhost&insecure=1#hy2".to_string(),
+            format!("tuic://{uuid}:pw@127.0.0.1:21006?sni=localhost&alpn=h3&allow_insecure=1#tuic"),
+            format!("vless://{uuid}@127.0.0.1:21007?security=tls&sni=localhost&allowInsecure=1&type=grpc&serviceName=svc#vless-grpc"),
+        ];
+        let geoip = res().join("geoip-ir.srs");
+        let geosite = res().join("geosite-ir.srs");
+        let rules = RulePaths { geoip_ir: &geoip, geosite_ir: &geosite };
+        let mut failures = vec![];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for (i, link) in links.iter().enumerate() {
+            let p = parse_link(link).unwrap();
+            let mixed = 22000 + i as u16;
+            let s = Settings { mode: Mode::Proxy, mixed_port: mixed, bypass_iran: true, ..Default::default() };
+            let clash = free_port();
+            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec");
+            // Our target is on localhost, which normally goes direct; force it through the proxy.
+            cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
+            let cpath = dir.join(format!("client{i}.json"));
+            std::fs::write(&cpath, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            let name = p.name.clone();
+            let client = Mutex::new(Some(spawn(&exe, &cpath, &dir, clash, "sec".into(), move |l| eprintln!("[{name}] {l}")).unwrap()));
+            let res: Result<String, String> = rt.block_on(async {
+                wait_ready(&client, clash, "sec").await?;
+                let c = reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{mixed}")).unwrap())
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let body = c.get(format!("http://127.0.0.1:{target}/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+                let totals = traffic_totals(clash, "sec").await;
+                Ok(format!("{body} totals={totals:?}"))
+            });
+            match res {
+                Ok(b) if b.starts_with("pol-ok") => eprintln!("PASS {}: {b}", p.name),
+                Ok(b) => failures.push(format!("{}: unexpected body {b}", p.name)),
+                Err(e) => failures.push(format!("{}: {e}", p.name)),
+            }
+            drop(client);
+        }
+        drop(srv);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}

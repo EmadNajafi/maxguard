@@ -1,0 +1,203 @@
+﻿//! Builds sing-box 1.14 configuration files.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Proxy,
+    Tun,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: Mode,
+    pub bypass_iran: bool,
+    pub tls_fragment: bool,
+    /// One of: cloudflare, google, quad9
+    pub remote_dns: String,
+    pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub auto_connect: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: Mode::Proxy,
+            bypass_iran: true,
+            tls_fragment: false,
+            remote_dns: "cloudflare".into(),
+            mixed_port: 10820,
+            allow_lan: false,
+            auto_connect: false,
+        }
+    }
+}
+
+pub struct RulePaths<'a> {
+    pub geoip_ir: &'a Path,
+    pub geosite_ir: &'a Path,
+}
+
+fn remote_dns_server(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "google" => ("8.8.8.8", "dns.google"),
+        "quad9" => ("9.9.9.9", "dns.quad9.net"),
+        _ => ("1.1.1.1", "cloudflare-dns.com"),
+    }
+}
+
+pub fn clash_api(port: u16, secret: &str) -> Value {
+    json!({"clash_api": {"external_controller": format!("127.0.0.1:{port}"), "secret": secret}})
+}
+
+/// Main config used while connected.
+pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str) -> Value {
+    let mut proxy = outbound.clone();
+    proxy["tag"] = json!("proxy");
+
+    let mut inbounds = vec![json!({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": if s.allow_lan { "0.0.0.0" } else { "127.0.0.1" },
+        "listen_port": s.mixed_port,
+    })];
+    if s.mode == Mode::Tun {
+        inbounds.push(json!({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "Pol",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 9000,
+            "auto_route": true,
+            "strict_route": true,
+            "stack": "mixed",
+        }));
+    }
+
+    let (dns_ip, _) = remote_dns_server(&s.remote_dns);
+    let mut dns_rules = vec![];
+    let mut route_rules = vec![
+        json!({"action": "sniff"}),
+        json!({"protocol": "dns", "action": "hijack-dns"}),
+        json!({"ip_is_private": true, "outbound": "direct"}),
+    ];
+    let mut rule_sets = vec![];
+    if s.bypass_iran {
+        rule_sets.push(json!({"type": "local", "tag": "geoip-ir", "format": "binary", "path": rules.geoip_ir.to_string_lossy()}));
+        rule_sets.push(json!({"type": "local", "tag": "geosite-ir", "format": "binary", "path": rules.geosite_ir.to_string_lossy()}));
+        dns_rules.push(json!({"rule_set": ["geosite-ir"], "domain_suffix": [".ir"], "server": "local"}));
+        route_rules.push(json!({"domain_suffix": [".ir"], "outbound": "direct"}));
+        route_rules.push(json!({"rule_set": ["geoip-ir", "geosite-ir"], "outbound": "direct"}));
+    }
+    if s.tls_fragment {
+        // Applied before the final route so proxied TLS handshakes are fragmented.
+        route_rules.push(json!({"action": "route-options", "tls_record_fragment": true}));
+    }
+
+    json!({
+        "log": {"level": "info", "timestamp": true},
+        "dns": {
+            "servers": [
+                {"type": "https", "tag": "remote", "server": dns_ip, "detour": "proxy"},
+                {"type": "local", "tag": "local"}
+            ],
+            "rules": dns_rules,
+            "final": "remote",
+        },
+        "inbounds": inbounds,
+        "outbounds": [proxy, {"type": "direct", "tag": "direct"}],
+        "route": {
+            "rules": route_rules,
+            "rule_set": rule_sets,
+            "final": "proxy",
+            "auto_detect_interface": true,
+            "default_domain_resolver": "local",
+        },
+        "experimental": clash_api(clash_port, secret),
+    })
+}
+
+/// Config with every profile as an outbound and no inbounds, used to
+/// measure real delays through the clash API.
+pub fn build_tester(outbounds: &[(String, Value)], clash_port: u16, secret: &str) -> Value {
+    let mut obs: Vec<Value> = outbounds
+        .iter()
+        .map(|(tag, ob)| {
+            let mut o = ob.clone();
+            o["tag"] = json!(tag);
+            o
+        })
+        .collect();
+    obs.push(json!({"type": "direct", "tag": "direct"}));
+    json!({
+        "log": {"level": "warn"},
+        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "outbounds": obs,
+        "route": {"final": "direct", "auto_detect_interface": true, "default_domain_resolver": "local"},
+        "experimental": clash_api(clash_port, secret),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::links::parse_link;
+    use std::path::PathBuf;
+
+    const SAMPLES: &[&str] = &[
+        "vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@1.2.3.4:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.speedtest.net&fp=chrome&pbk=SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc&sid=6ba85179&type=tcp#r",
+        "vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@ex.com:443?security=tls&type=ws&host=cdn.ex.com&path=%2Fws%3Fed%3D2048&sni=cdn.ex.com&alpn=h2,http/1.1&fp=chrome#ws",
+        "vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@ex.com:443?security=tls&type=grpc&serviceName=svc#grpc",
+        "vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@ex.com:80?security=none&type=httpupgrade&host=h.com&path=%2Fup#hu",
+        "vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@ex.com:80?security=none&type=tcp&headerType=http&host=h.com&path=%2F#tcphttp",
+        "vmess://eyJ2IjoiMiIsInBzIjoieCIsImFkZCI6ImV4LmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6IjBiNmExYjU0LTViMmUtNGYwYS05YzFlLTFmMmEzYjRjNWQ2ZSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJoLmNvbSIsInBhdGgiOiIvdm0iLCJ0bHMiOiJ0bHMiLCJzbmkiOiJoLmNvbSJ9",
+        "trojan://pass@ex.com:443?sni=ex.com&type=tcp&fp=firefox#t",
+        "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpzZWNyZXQ@1.2.3.4:8388#ss",
+        "ss://2022-blake3-aes-128-gcm:WFhYWFhYWFhYWFhYWFhYWA%3D%3D@1.2.3.4:443#ss22",
+        "hy2://pass@ex.com:443?sni=ex.com&insecure=1&obfs=salamander&obfs-password=ob&mport=20000-30000#hy",
+        "tuic://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e:pw@ex.com:443?congestion_control=bbr&alpn=h3&sni=ex.com#tuic",
+    ];
+
+    fn res() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
+    }
+
+    /// Every generated config must pass `sing-box check` in both modes.
+    #[test]
+    fn generated_configs_pass_singbox_check() {
+        let exe = res().join("sing-box.exe");
+        assert!(exe.exists(), "sing-box.exe missing");
+        let dir = std::env::temp_dir().join("pol-config-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let geoip = res().join("geoip-ir.srs");
+        let geosite = res().join("geosite-ir.srs");
+        let rules = RulePaths { geoip_ir: &geoip, geosite_ir: &geosite };
+        let mut failures = vec![];
+        for (i, link) in SAMPLES.iter().enumerate() {
+            let p = parse_link(link).unwrap_or_else(|e| panic!("{link}: {e}"));
+            for mode in [Mode::Proxy, Mode::Tun] {
+                for frag in [false, true] {
+                    let s = Settings { mode, tls_fragment: frag, ..Default::default() };
+                    let cfg = build(&p.outbound, &s, &rules, 19999, "x");
+                    let path = dir.join(format!("c{i}.json"));
+                    std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+                    if let Err(e) = crate::core::check(&exe, &path, &dir) {
+                        failures.push(format!("{} {:?} frag={frag}: {e}", p.name, mode));
+                    }
+                }
+            }
+        }
+        let all: Vec<(String, Value)> = SAMPLES.iter().enumerate().map(|(i, l)| (format!("p{i}"), parse_link(l).unwrap().outbound)).collect();
+        let path = dir.join("tester.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&build_tester(&all, 19998, "x")).unwrap()).unwrap();
+        if let Err(e) = crate::core::check(&exe, &path, &dir) {
+            failures.push(format!("tester: {e}"));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}
