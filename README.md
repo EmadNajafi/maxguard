@@ -34,6 +34,7 @@ cargo test --lib live_ -- --ignored --nocapture    # اتصال واقعی به 
 ```
 
 ## مجوزها
+- کد این پروژه: GPL-3.0 (فایل `LICENSE`)
 - sing-box: GPL-3.0
 - DB-IP Lite: CC BY 4.0 (db-ip.com)
 - Iran rules از Chocolate4U: GPL-3.0
