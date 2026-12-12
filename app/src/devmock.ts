@@ -11,10 +11,10 @@ const snap: any = {
   connected_at: Math.floor(Date.now() / 1000) - 83, elevated: false,
   home: { ip: "5.120.44.17", country: "IR", lat: 35.7, lon: 51.4 },
   exit: { ip: "185.107.56.23", country: "NL" },
-  settings: { mode: "proxy", bypass_iran: true, tls_fragment: false, remote_dns: "cloudflare", mixed_port: 10820, allow_lan: false, auto_connect: false },
+  settings: { mode: "proxy", bypass_iran: true, tls_fragment: false, remote_dns: "cloudflare", mixed_port: 10820, allow_lan: false, auto_connect: false, core: "auto" },
   subs: [{ id: "s1", name: "سرویس من", url: "https://x", updated_at: Math.floor(Date.now() / 1000) - 3600, upload: 2e9, download: 18e9, total: 50e9, expire: Math.floor(Date.now() / 1000) + 86400 * 12 }],
   profiles: [
-    { id: "a", name: "🇳🇱 Netherlands-1", protocol: "Hysteria2", server: "nl1.example.com", port: 443, country: "NL", sub_id: "s1", delay: 182 },
+    { id: "a", name: "🇳🇱 Netherlands-1", protocol: "VLESS", server: "nl1.example.com", port: 443, country: "NL", sub_id: "s1", delay: 182, outbound: null, xray: {} },
     { id: "b", name: "🇳🇱 Netherlands-2", protocol: "VLESS", server: "nl2.example.com", port: 443, country: "NL", sub_id: "s1", delay: 240 },
     { id: "c", name: "🇩🇪 Germany Reality", protocol: "VLESS", server: "de.example.com", port: 443, country: "DE", sub_id: "s1", delay: 310 },
     { id: "d", name: "Finland TUIC", protocol: "TUIC", server: "fi.example.com", port: 443, country: "FI", sub_id: "s1", delay: 520 },

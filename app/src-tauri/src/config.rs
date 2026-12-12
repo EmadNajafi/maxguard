@@ -22,6 +22,9 @@ pub struct Settings {
     pub mixed_port: u16,
     pub allow_lan: bool,
     pub auto_connect: bool,
+    /// "auto": sing-box, and Xray only for links sing-box can't run.
+    /// "xray": Xray for every link it supports (VLESS, VMess, Trojan, Shadowsocks).
+    pub core: String,
 }
 
 impl Default for Settings {
@@ -34,6 +37,7 @@ impl Default for Settings {
             mixed_port: 10820,
             allow_lan: false,
             auto_connect: false,
+            core: "auto".into(),
         }
     }
 }
@@ -51,12 +55,15 @@ fn remote_dns_server(name: &str) -> (&'static str, &'static str) {
     }
 }
 
+pub const XRAY_EXE: &str = "xray.exe";
+
 pub fn clash_api(port: u16, secret: &str) -> Value {
     json!({"clash_api": {"external_controller": format!("127.0.0.1:{port}"), "secret": secret}})
 }
 
 /// Main config used while connected.
-pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str) -> Value {
+/// `via_xray`: `outbound` is a SOCKS hop to a local Xray process.
+pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str, via_xray: bool) -> Value {
     let mut proxy = outbound.clone();
     proxy["tag"] = json!("proxy");
 
@@ -81,11 +88,14 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
 
     let (dns_ip, _) = remote_dns_server(&s.remote_dns);
     let mut dns_rules = vec![];
-    let mut route_rules = vec![
-        json!({"action": "sniff"}),
-        json!({"protocol": "dns", "action": "hijack-dns"}),
-        json!({"ip_is_private": true, "outbound": "direct"}),
-    ];
+    let mut route_rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
+    if via_xray && s.mode == Mode::Tun {
+        // Xray's own connections to the server must leave outside the tunnel,
+        // and its lookups of the server name must not need the proxy.
+        route_rules.push(json!({"process_name": [XRAY_EXE], "outbound": "direct"}));
+        dns_rules.push(json!({"process_name": [XRAY_EXE], "server": "local"}));
+    }
+    route_rules.push(json!({"ip_is_private": true, "outbound": "direct"}));
     let mut rule_sets = vec![];
     if s.bypass_iran {
         rule_sets.push(json!({"type": "local", "tag": "geoip-ir", "format": "binary", "path": rules.geoip_ir.to_string_lossy()}));
@@ -94,12 +104,13 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
         route_rules.push(json!({"domain_suffix": [".ir"], "outbound": "direct"}));
         route_rules.push(json!({"rule_set": ["geoip-ir", "geosite-ir"], "outbound": "direct"}));
     }
-    if s.tls_fragment {
+    // With Xray the TLS handshake happens inside Xray, which fragments it itself.
+    if s.tls_fragment && !via_xray {
         // Applied before the final route so proxied TLS handshakes are fragmented.
         route_rules.push(json!({"action": "route-options", "tls_record_fragment": true}));
     }
 
-    json!({
+    let mut cfg = json!({
         "log": {"level": "info", "timestamp": true},
         "dns": {
             "servers": [
@@ -119,7 +130,14 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
             "default_domain_resolver": "local",
         },
         "experimental": clash_api(clash_port, secret),
-    })
+    });
+    if s.mode == Mode::Tun {
+        // Apps would otherwise get IPv6 addresses that a server without IPv6
+        // cannot reach; the tunnel accepts the connection anyway, so they never
+        // fall back to IPv4.
+        cfg["dns"]["strategy"] = json!("ipv4_only");
+    }
+    cfg
 }
 
 /// Config with every profile as an outbound and no inbounds, used to
@@ -183,13 +201,23 @@ mod tests {
             for mode in [Mode::Proxy, Mode::Tun] {
                 for frag in [false, true] {
                     let s = Settings { mode, tls_fragment: frag, ..Default::default() };
-                    let cfg = build(&p.outbound, &s, &rules, 19999, "x");
+                    let cfg = build(&p.outbound, &s, &rules, 19999, "x", false);
                     let path = dir.join(format!("c{i}.json"));
                     std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
                     if let Err(e) = crate::core::check(&exe, &path, &dir) {
                         failures.push(format!("{} {:?} frag={frag}: {e}", p.name, mode));
                     }
                 }
+            }
+        }
+        // The Xray hop (SOCKS to local Xray) in both modes.
+        for mode in [Mode::Proxy, Mode::Tun] {
+            let s = Settings { mode, tls_fragment: true, ..Default::default() };
+            let cfg = build(&crate::xray::socks_outbound(20000), &s, &rules, 19999, "x", true);
+            let path = dir.join("cx.json");
+            std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            if let Err(e) = crate::core::check(&exe, &path, &dir) {
+                failures.push(format!("xray hop {:?}: {e}", mode));
             }
         }
         let all: Vec<(String, Value)> = SAMPLES.iter().enumerate().map(|(i, l)| (format!("p{i}"), parse_link(l).unwrap().outbound)).collect();

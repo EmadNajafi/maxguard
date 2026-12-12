@@ -91,11 +91,41 @@ pub fn spawn(
     on_line: impl Fn(String) + Send + Sync + Clone + 'static,
 ) -> Result<Core, String> {
     let mut cmd = Command::new(exe);
-    cmd.args(["run", "--disable-color", "-c"])
-        .arg(config)
-        .arg("-D")
-        .arg(workdir)
-        .stdin(Stdio::null())
+    cmd.args(["run", "--disable-color", "-c"]).arg(config).arg("-D").arg(workdir);
+    spawn_cmd(cmd, clash_port, secret, on_line)
+}
+
+/// Starts Xray with a config from `xray::client_config` / `tester_config`.
+pub fn spawn_xray(exe: &Path, config: &Path, on_line: impl Fn(String) + Send + Sync + Clone + 'static) -> Result<Core, String> {
+    let mut cmd = Command::new(exe);
+    cmd.args(["run", "-c"]).arg(config);
+    // Xray looks for geo files next to itself; we don't use them.
+    cmd.env("XRAY_LOCATION_ASSET", exe.parent().unwrap_or(Path::new(".")));
+    spawn_cmd(cmd, 0, String::new(), on_line)
+}
+
+/// Waits until every port is accepting connections, or the process dies.
+pub async fn wait_ports(core: &std::sync::Mutex<Option<Core>>, ports: &[u16]) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        {
+            let mut g = core.lock().unwrap();
+            if !g.as_mut().map(|c| c.alive()).unwrap_or(false) {
+                return Err("Xray بلافاصله بسته شد".into());
+            }
+        }
+        if ports.iter().all(|p| std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], *p).into(), Duration::from_millis(300)).is_ok()) {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("Xray در زمان مقرر آماده نشد".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn spawn_cmd(mut cmd: Command, clash_port: u16, secret: String, on_line: impl Fn(String) + Send + Sync + Clone + 'static) -> Result<Core, String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -265,7 +295,7 @@ mod live_tests {
             let mixed = 22000 + i as u16;
             let s = Settings { mode: Mode::Proxy, mixed_port: mixed, bypass_iran: true, ..Default::default() };
             let clash = free_port();
-            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec");
+            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec", false);
             // Our target is on localhost, which normally goes direct; force it through the proxy.
             cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
             let cpath = dir.join(format!("client{i}.json"));
@@ -291,6 +321,73 @@ mod live_tests {
             drop(client);
         }
         drop(srv);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+    /// Live test of the Xray path: sing-box (mixed inbound) -> SOCKS -> Xray
+    /// client -> local Xray server (started by hand, see README) -> target.
+    #[test]
+    #[ignore]
+    fn live_xray() {
+        let sb = res().join("sing-box.exe");
+        let xr = res().join("xray.exe");
+        let dir = std::env::temp_dir().join("pol-xray-live");
+        std::fs::create_dir_all(&dir).unwrap();
+        let uuid = "0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e";
+        let pin = "cce82ad6b135727178f9cb1682b7561e55b12126d2a5aaf470a5e94b6d7a16d8";
+        use base64::Engine;
+        let vm = base64::engine::general_purpose::STANDARD.encode(format!(r#"{{"v":"2","ps":"vmess-xhttp","add":"127.0.0.1","port":"23003","id":"{uuid}","aid":"0","net":"xhttp","path":"/vx","tls":""}}"#));
+        let links = vec![
+            format!("vless://{uuid}@127.0.0.1:23001?type=xhttp&path=%2Fxh#vless-xhttp"),
+            format!("vless://{uuid}@127.0.0.1:23002?type=kcp&headerType=wechat-video&seed=s1#vless-kcp"),
+            format!("vmess://{vm}"),
+            format!("vless://{uuid}@127.0.0.1:23004?type=xhttp&path=%2Ftx&security=tls&sni=localhost&pcs={pin}#vless-xhttp-tls"),
+            format!("trojan://pw@127.0.0.1:23005?type=ws&path=%2Ftw&security=tls&sni=localhost&pcs={pin}#trojan-ws-xray"),
+        ];
+        let geoip = res().join("geoip-ir.srs");
+        let geosite = res().join("geosite-ir.srs");
+        let rules = RulePaths { geoip_ir: &geoip, geosite_ir: &geosite };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut failures = vec![];
+        for (i, link) in links.iter().enumerate() {
+            let p = parse_link(link).unwrap_or_else(|e| panic!("{link}: {e}"));
+            let xob = p.xray.clone().unwrap_or_else(|| panic!("{}: no xray outbound", p.name));
+            for frag in [false, true] {
+                let socks = free_port();
+                let xpath = dir.join(format!("xc{i}.json"));
+                std::fs::write(&xpath, serde_json::to_vec_pretty(&crate::xray::client_config(&xob, socks, frag)).unwrap()).unwrap();
+                let name = p.name.clone();
+                let xp = Mutex::new(Some(spawn_xray(&xr, &xpath, move |l| eprintln!("[xray {name}] {l}")).unwrap()));
+                let mixed = free_port();
+                let s = Settings { mode: Mode::Proxy, mixed_port: mixed, tls_fragment: frag, ..Default::default() };
+                let clash = free_port();
+                let mut cfg = build(&crate::xray::socks_outbound(socks), &s, &rules, clash, "sec", true);
+                cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
+                let cpath = dir.join(format!("sc{i}.json"));
+                std::fs::write(&cpath, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+                let client = Mutex::new(Some(spawn(&sb, &cpath, &dir, clash, "sec".into(), |_| {}).unwrap()));
+                let res: Result<String, String> = rt.block_on(async {
+                    wait_ports(&xp, &[socks]).await?;
+                    wait_ready(&client, clash, "sec").await?;
+                    let c = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{mixed}")).unwrap()).timeout(Duration::from_secs(10)).build().unwrap();
+                    // Xray 26 servers refuse private targets, so fetch a public URL.
+                    let st = c.get("http://www.gstatic.com/generate_204").send().await.map_err(|e| e.to_string())?.status();
+                    let body = if st.as_u16() == 204 { "pol-ok".to_string() } else { format!("status {st}") };
+                    // Delay test path: sing-box tester -> SOCKS -> Xray.
+                    let tport = free_port();
+                    let tpath = dir.join(format!("t{i}.json"));
+                    std::fs::write(&tpath, serde_json::to_vec_pretty(&crate::config::build_tester(&[("x".into(), crate::xray::socks_outbound(socks))], tport, "sec")).unwrap()).unwrap();
+                    let tester = Mutex::new(Some(spawn(&sb, &tpath, &dir, tport, "sec".into(), |_| {}).unwrap()));
+                    wait_ready(&tester, tport, "sec").await?;
+                    let d = delay(&http(), tport, "sec", "x").await;
+                    Ok(format!("{body} delay={d:?} totals={:?}", traffic_totals(clash, "sec").await))
+                });
+                match res {
+                    Ok(b) if b.starts_with("pol-ok") && !b.contains("delay=None") => eprintln!("PASS {} frag={frag}: {b}", p.name),
+                    Ok(b) => failures.push(format!("{} frag={frag}: {b}", p.name)),
+                    Err(e) => failures.push(format!("{} frag={frag}: {e}", p.name)),
+                }
+            }
+        }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

@@ -9,3 +9,5 @@ app/.claude/
 
 # sing-box binary is downloaded by scripts/fetch-sing-box.ps1 (too large for git)
 app/src-tauri/resources/sing-box.exe
+# Xray binary is downloaded by scripts/fetch-xray.ps1
+app/src-tauri/resources/xray.exe

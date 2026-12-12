@@ -1,0 +1,9 @@
+{"log":{"loglevel":"warning"},
+ "inbounds":[
+  {"listen":"127.0.0.1","port":23001,"protocol":"vless","settings":{"clients":[{"id":"0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e"}],"decryption":"none"},"streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/xh"}}},
+  {"listen":"127.0.0.1","port":23002,"protocol":"vless","settings":{"clients":[{"id":"0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e"}],"decryption":"none"},"streamSettings":{"network":"kcp","kcpSettings":{"header":{"type":"wechat-video"},"seed":"s1"}}},
+  {"listen":"127.0.0.1","port":23003,"protocol":"vmess","settings":{"clients":[{"id":"0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e"}]},"streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/vx"}}},
+  {"listen":"127.0.0.1","port":23004,"protocol":"vless","settings":{"clients":[{"id":"0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e"}],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"cert.pem","keyFile":"key.pem"}]},"xhttpSettings":{"path":"/tx"}}},
+  {"listen":"127.0.0.1","port":23005,"protocol":"trojan","settings":{"clients":[{"password":"pw"}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"certificates":[{"certificateFile":"cert.pem","keyFile":"key.pem"}]},"wsSettings":{"path":"/tw"}}}
+ ],
+ "outbounds":[{"protocol":"freedom"}]}

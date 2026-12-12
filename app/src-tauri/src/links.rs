@@ -13,8 +13,10 @@ pub struct ParsedLink {
     pub protocol: String,
     pub server: String,
     pub port: u16,
-    /// sing-box outbound without `tag`.
+    /// sing-box outbound without `tag`; null when only Xray can run this link.
     pub outbound: Value,
+    /// Xray outbound without `tag`, when Xray can run this link.
+    pub xray: Option<Value>,
 }
 
 pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
@@ -27,21 +29,21 @@ pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
     engines.iter().find_map(|e| e.decode(trimmed).ok())
 }
 
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
 /// Splits `scheme://userinfo@host:port/path?query#fragment` without relying on
 /// URL normalisation (which would mangle some links).
-struct RawUrl {
-    user: Option<String>,
-    host: String,
-    port: Option<String>,
-    query: HashMap<String, String>,
-    name: Option<String>,
+pub(crate) struct RawUrl {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<String>,
+    pub query: HashMap<String, String>,
+    pub name: Option<String>,
 }
 
-fn split_url(rest: &str) -> Result<RawUrl, String> {
+pub(crate) fn split_url(rest: &str) -> Result<RawUrl, String> {
     let (rest, frag) = match rest.split_once('#') {
         Some((a, b)) => (a, Some(pct(b).trim().to_string())),
         None => (rest, None),
@@ -76,29 +78,33 @@ fn split_url(rest: &str) -> Result<RawUrl, String> {
     Ok(RawUrl { user, host, port, query, name: frag.filter(|n| !n.is_empty()) })
 }
 
-fn parse_port(p: Option<&str>) -> Result<u16, String> {
+pub(crate) fn parse_port(p: Option<&str>) -> Result<u16, String> {
     let p = p.ok_or("پورت مشخص نشده")?;
     p.trim().parse::<u16>().map_err(|_| format!("پورت نامعتبر: {p}"))
 }
 
-fn truthy(v: Option<&String>) -> bool {
+pub(crate) fn truthy(v: Option<&String>) -> bool {
     matches!(v.map(|s| s.to_lowercase()), Some(ref s) if s == "1" || s == "true")
 }
 
-fn non_empty(v: Option<&String>) -> Option<String> {
+pub(crate) fn non_empty(v: Option<&String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn alpn_list(v: Option<&String>) -> Option<Value> {
+pub(crate) fn alpn_list(v: Option<&String>) -> Option<Value> {
     non_empty(v).map(|s| {
         Value::Array(s.split(',').map(|a| Value::String(a.trim().to_string())).filter(|a| a != "").collect())
     })
 }
 
 /// Builds the `tls` object shared by vless/vmess/trojan.
-fn build_tls(q: &HashMap<String, String>, security: &str, host: &str, default_sni: Option<&str>) -> Option<Value> {
+fn build_tls(q: &HashMap<String, String>, security: &str, host: &str, default_sni: Option<&str>) -> Result<Option<Value>, String> {
     if security != "tls" && security != "reality" && security != "xtls" {
-        return None;
+        return Ok(None);
+    }
+    if non_empty(q.get("pcs")).is_some() || non_empty(q.get("vcn")).is_some() {
+        // Certificate pinning (Xray links) has no sing-box equivalent.
+        return Err("پین کردن گواهی (pcs) در sing-box پشتیبانی نمی‌شود".into());
     }
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
@@ -129,7 +135,7 @@ fn build_tls(q: &HashMap<String, String>, security: &str, host: &str, default_sn
     } else if let Some(fp) = fp.filter(|f| f != "none") {
         tls.insert("utls".into(), json!({"enabled": true, "fingerprint": fp}));
     }
-    Some(Value::Object(tls))
+    Ok(Some(Value::Object(tls)))
 }
 
 /// Builds a v2ray transport object. `net` is the link's network type.
@@ -194,7 +200,7 @@ fn build_transport(net: &str, header_type: &str, host: Option<String>, path: Opt
     }
 }
 
-fn default_name(host: &str, port: u16) -> String {
+pub(crate) fn default_name(host: &str, port: u16) -> String {
     format!("{host}:{port}")
 }
 
@@ -203,6 +209,11 @@ fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
     let uuid = pct(u.user.as_deref().ok_or("UUID مشخص نشده")?);
     let port = parse_port(u.port.as_deref())?;
     let q = &u.query;
+    if let Some(enc) = non_empty(q.get("encryption")) {
+        if enc != "none" {
+            return Err("VLESS Encryption در sing-box پشتیبانی نمی‌شود".into());
+        }
+    }
     let security = q.get("security").map(|s| s.to_lowercase()).unwrap_or_default();
     let mut ob = json!({
         "type": "vless",
@@ -216,7 +227,7 @@ fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
             ob["flow"] = json!("xtls-rprx-vision");
         }
     }
-    if let Some(tls) = build_tls(q, &security, &u.host, None) {
+    if let Some(tls) = build_tls(q, &security, &u.host, None)? {
         ob["tls"] = tls;
     }
     let net = q.get("type").cloned().unwrap_or_default();
@@ -235,6 +246,7 @@ fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
         server: u.host,
         port,
         outbound: ob,
+        xray: None,
     })
 }
 
@@ -245,7 +257,7 @@ fn parse_trojan(rest: &str) -> Result<ParsedLink, String> {
     let q = &u.query;
     let security = q.get("security").map(|s| s.to_lowercase()).unwrap_or_else(|| "tls".into());
     let mut ob = json!({"type": "trojan", "server": u.host, "server_port": port, "password": password});
-    if let Some(tls) = build_tls(q, if security.is_empty() { "tls" } else { &security }, &u.host, None) {
+    if let Some(tls) = build_tls(q, if security.is_empty() { "tls" } else { &security }, &u.host, None)? {
         ob["tls"] = tls;
     }
     let net = q.get("type").cloned().unwrap_or_default();
@@ -264,10 +276,11 @@ fn parse_trojan(rest: &str) -> Result<ParsedLink, String> {
         server: u.host,
         port,
         outbound: ob,
+        xray: None,
     })
 }
 
-fn json_str(v: &Value, k: &str) -> String {
+pub(crate) fn json_str(v: &Value, k: &str) -> String {
     match v.get(k) {
         Some(Value::String(s)) => s.trim().to_string(),
         Some(Value::Number(n)) => n.to_string(),
@@ -305,7 +318,7 @@ fn parse_vmess(rest: &str) -> Result<ParsedLink, String> {
     }
     let tls_mode = json_str(&v, "tls").to_lowercase();
     let host_header = json_str(&v, "host");
-    if let Some(tls) = build_tls(&q, &tls_mode, &host, Some(&host_header)) {
+    if let Some(tls) = build_tls(&q, &tls_mode, &host, Some(&host_header))? {
         ob["tls"] = tls;
     }
     let net = json_str(&v, "net");
@@ -328,6 +341,7 @@ fn parse_vmess(rest: &str) -> Result<ParsedLink, String> {
         server: host,
         port,
         outbound: ob,
+        xray: None,
     })
 }
 
@@ -380,6 +394,7 @@ fn parse_ss(rest: &str) -> Result<ParsedLink, String> {
         server: u.host,
         port,
         outbound: ob,
+        xray: None,
     })
 }
 
@@ -439,6 +454,7 @@ fn parse_hy2(rest: &str) -> Result<ParsedLink, String> {
         server: u.host,
         port,
         outbound: ob,
+        xray: None,
     })
 }
 
@@ -472,10 +488,12 @@ fn parse_tuic(rest: &str) -> Result<ParsedLink, String> {
         server: u.host,
         port,
         outbound: ob,
+        xray: None,
     })
 }
 
-pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
+/// sing-box only.
+pub(crate) fn parse_singbox(link: &str) -> Result<ParsedLink, String> {
     let link = link.trim();
     let (scheme, rest) = link.split_once("://").ok_or("این یک لینک کانفیگ نیست")?;
     match scheme.to_lowercase().as_str() {
@@ -486,6 +504,35 @@ pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
         "hy2" | "hysteria2" => parse_hy2(rest),
         "tuic" => parse_tuic(rest),
         other => Err(format!("پروتکل {other} پشتیبانی نمی‌شود")),
+    }
+}
+
+/// Parses a link for both cores. sing-box is used when it can run the link;
+/// links only Xray understands (XHTTP, mKCP, VLESS Encryption) get a null
+/// sing-box outbound and run through Xray.
+pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
+    let sb = parse_singbox(link);
+    let is_xray_scheme = link.trim().split_once("://").map(|(s, _)| matches!(s.to_lowercase().as_str(), "vless" | "vmess" | "trojan" | "ss")).unwrap_or(false);
+    let xr = if is_xray_scheme { Some(crate::xray::parse(link)) } else { None };
+    match (sb, xr) {
+        (Ok(mut p), Some(Ok(x))) => {
+            // Xray 26 can't skip certificate checks; leave such links to sing-box.
+            if !x.insecure_unpinned {
+                p.xray = Some(x.outbound);
+            }
+            Ok(p)
+        }
+        (Ok(p), _) => Ok(p),
+        (Err(_), Some(Ok(x))) => Ok(ParsedLink {
+            name: x.name,
+            protocol: x.protocol,
+            server: x.server,
+            port: x.port,
+            outbound: Value::Null,
+            xray: Some(x.outbound),
+        }),
+        (Err(e), Some(Err(xe))) if e.contains("sing-box") => Err(xe),
+        (Err(e), _) => Err(e),
     }
 }
 
@@ -540,8 +587,20 @@ mod tests {
     }
 
     #[test]
-    fn vless_xhttp_rejected() {
-        assert!(parse_link("vless://u@h.com:443?type=xhttp&security=tls").is_err());
+    fn vless_xhttp_goes_to_xray() {
+        let p = parse_link("vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@h.com:443?type=xhttp&security=tls#x").unwrap();
+        assert!(p.outbound.is_null());
+        assert_eq!(p.xray.as_ref().unwrap()["streamSettings"]["network"], "xhttp");
+        // Plain VLESS to a public host: neither core can run it.
+        assert!(parse_link("vless://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e@h.com:80?type=xhttp#x").is_err());
+        // Links both cores run keep both outbounds; allowInsecure stays on sing-box only.
+        let p = parse_link("trojan://pw@h.com:443?sni=h.com#t").unwrap();
+        assert!(!p.outbound.is_null() && p.xray.is_some());
+        let p = parse_link("trojan://pw@h.com:443?sni=h.com&allowInsecure=1#t").unwrap();
+        assert!(p.xray.is_none());
+        // A pinned certificate only works in Xray.
+        let p = parse_link("trojan://pw@h.com:443?sni=h.com&pcs=abcd#t").unwrap();
+        assert!(p.outbound.is_null() && p.xray.is_some());
     }
 
     #[test]

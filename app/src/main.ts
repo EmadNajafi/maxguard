@@ -11,6 +11,7 @@ type Phase = "off" | "connecting" | "on";
 interface Profile {
   id: string; name: string; protocol: string; server: string; port: number;
   country?: string | null; country_src?: string | null; sub_id?: string | null; delay?: number | null;
+  outbound?: unknown; xray?: unknown;
 }
 interface Sub {
   id: string; name: string; url: string; updated_at?: number | null; upload?: number | null;
@@ -18,14 +19,14 @@ interface Sub {
 }
 interface Settings {
   mode: "proxy" | "tun"; bypass_iran: boolean; tls_fragment: boolean; remote_dns: string;
-  mixed_port: number; allow_lan: boolean; auto_connect: boolean;
+  mixed_port: number; allow_lan: boolean; auto_connect: boolean; core: "auto" | "xray";
 }
 interface IpInfo { ip: string; country?: string | null; city?: string | null; lat?: number | null; lon?: number | null; }
 interface Country { code: string; lat: number; lon: number; fa: string; }
 interface Snapshot {
   phase: Phase; error?: string | null; selected?: string | null; connected_id?: string | null;
   connected_at?: number | null; profiles: Profile[]; subs: Sub[]; settings: Settings; elevated: boolean;
-  home?: IpInfo | null; exit?: IpInfo | null; countries: Country[];
+  home?: IpInfo | null; exit?: IpInfo | null; engine?: string | null; countries: Country[];
 }
 
 let snap: Snapshot | null = null;
@@ -237,7 +238,7 @@ function renderHome() {
     title.classList.add("on");
     const cc = snap.exit?.country ?? sel?.country;
     title.textContent = `متصل${cc ? " به " + countryName(cc) : ""}`;
-    sub.textContent = `${sel?.name ?? ""} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? "حالت TUN" : "پراکسی سیستم"}`;
+    sub.textContent = `${sel?.name ?? ""} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? "حالت TUN" : "پراکسی سیستم"}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`;
   } else if (phase === "connecting") {
     title.classList.add("wait");
     title.textContent = "در حال اتصال…";
@@ -317,7 +318,7 @@ function renderServers() {
     const d = fmtDelay(p.delay);
     return `<div class="row ${p.id === snap!.selected ? "sel" : ""}" data-id="${esc(p.id)}">
       <span class="cc" title="${esc(countryName(p.country))}">${esc(p.country ?? "?")}</span>
-      <div class="nm"><div>${esc(p.name)}</div><div class="proto">${esc(p.protocol)} · ${esc(p.server)}:${p.port}</div></div>
+      <div class="nm"><div>${esc(p.name)}</div><div class="proto">${esc(p.protocol)}${p.outbound === null ? " · Xray" : ""} · ${esc(p.server)}:${p.port}</div></div>
       <span class="delay ${d.c}">${d.t}</span>
       <button class="iconbtn" data-act="test" data-id="${esc(p.id)}">تست</button>
       <button class="iconbtn" data-act="country" data-id="${esc(p.id)}">کشور</button>
@@ -447,6 +448,8 @@ async function renderSettings() {
   <div class="card"><h3>حالت اتصال</h3>
     <div class="opt"><div class="txt"><div>نوع اتصال</div><div>پراکسی سیستم برای مرورگر و بیشتر برنامه‌ها کافی است. TUN همه ترافیک ویندوز (حتی بازی‌ها) را رد می‌کند.</div></div>
       <div class="seg"><button data-mode="proxy" class="${s.mode === "proxy" ? "on" : ""}">پراکسی سیستم</button><button data-mode="tun" class="${s.mode === "tun" ? "on" : ""}">TUN</button></div></div>
+    <div class="opt"><div class="txt"><div>هسته</div><div>خودکار: sing-box، و Xray فقط برای کانفیگ‌هایی که sing-box نمی‌شناسد (XHTTP، mKCP). Xray: همه کانفیگ‌های VLESS، VMess، Trojan و Shadowsocks با Xray.</div></div>
+      <div class="seg"><button data-core="auto" class="${s.core !== "xray" ? "on" : ""}">خودکار</button><button data-core="xray" class="${s.core === "xray" ? "on" : ""}">Xray</button></div></div>
     ${s.mode === "tun" && !snap.elevated ? `<div class="note">حالت TUN دسترسی مدیر لازم دارد. <button id="btnElevate">اجرای مجدد با دسترسی مدیر</button></div>` : ""}
   </div>
   <div class="card"><h3>مسیریابی و ضدفیلتر</h3>
@@ -466,7 +469,8 @@ async function renderSettings() {
   </div>`;
   ($("optDns") as HTMLSelectElement).value = s.remote_dns;
   const save = (patch: Partial<Settings>) => call("save_settings", { settings: { ...snap!.settings, ...patch } });
-  document.querySelectorAll<HTMLButtonElement>(".seg button").forEach((b) => (b.onclick = () => save({ mode: b.dataset.mode as Settings["mode"] })));
+  document.querySelectorAll<HTMLButtonElement>(".seg button[data-mode]").forEach((b) => (b.onclick = () => save({ mode: b.dataset.mode as Settings["mode"] })));
+  document.querySelectorAll<HTMLButtonElement>(".seg button[data-core]").forEach((b) => (b.onclick = () => save({ core: b.dataset.core as Settings["core"] })));
   const el = document.getElementById("btnElevate");
   if (el) el.onclick = () => call("restart_as_admin");
   ($("optBypass") as HTMLInputElement).onchange = (e) => save({ bypass_iran: (e.target as HTMLInputElement).checked });

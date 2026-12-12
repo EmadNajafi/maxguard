@@ -4,6 +4,7 @@ mod geo;
 mod links;
 mod store;
 mod winsys;
+mod xray;
 
 use config::{Mode, RulePaths, Settings};
 use futures::StreamExt;
@@ -43,6 +44,9 @@ pub struct App {
     res_dir: PathBuf,
     store: Mutex<Store>,
     core: Mutex<Option<core::Core>>,
+    xray_core: Mutex<Option<core::Core>>,
+    /// Core carrying the current connection: "sing-box" or "Xray".
+    engine: Mutex<Option<String>>,
     phase: Mutex<Phase>,
     error: Mutex<Option<String>>,
     connected_id: Mutex<Option<String>>,
@@ -69,12 +73,16 @@ struct Snapshot {
     elevated: bool,
     home: Option<IpInfo>,
     exit: Option<IpInfo>,
+    engine: Option<String>,
     countries: &'static [geo::Country],
 }
 
 impl App {
     fn singbox(&self) -> PathBuf {
         self.res_dir.join("resources").join("sing-box.exe")
+    }
+    fn xray_exe(&self) -> PathBuf {
+        self.res_dir.join("resources").join(config::XRAY_EXE)
     }
     fn run_dir(&self) -> PathBuf {
         let d = self.data_dir.join("run");
@@ -109,6 +117,7 @@ impl App {
             elevated: winsys::is_elevated(),
             home: self.home.lock().unwrap().clone(),
             exit: self.exit.lock().unwrap().clone(),
+            engine: self.engine.lock().unwrap().clone(),
             countries: geo::COUNTRIES,
         }
     }
@@ -169,8 +178,49 @@ async fn lookup_ip(proxy_port: Option<u16>) -> Option<IpInfo> {
 
 // ---------- profiles ----------
 
-fn same_server(a: &Value, b: &Value) -> bool {
-    a == b
+/// Same server and settings. Compares the sing-box outbound when there is one
+/// (profiles saved before Xray support have no Xray outbound), else the Xray one.
+fn same_server(a: &Value, ax: &Option<Value>, b: &Value, bx: &Option<Value>) -> bool {
+    if !a.is_null() || !b.is_null() {
+        a == b
+    } else {
+        ax == bx
+    }
+}
+
+/// Resolves server names with the system resolver, in parallel, IPv4 first.
+/// Names that do not resolve are left out.
+async fn resolve_names(names: Vec<String>) -> std::collections::BTreeMap<String, Vec<String>> {
+    let tasks: Vec<_> = names
+        .into_iter()
+        .map(|n| {
+            tokio::spawn(async move {
+                let r = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((n.clone(), 443))).await;
+                let addrs: Vec<std::net::IpAddr> = match r {
+                    Ok(Ok(it)) => it.map(|a| a.ip()).collect(),
+                    _ => vec![],
+                };
+                let v4: Vec<String> = addrs.iter().filter(|a| a.is_ipv4()).map(|a| a.to_string()).collect();
+                let ips = if v4.is_empty() { addrs.iter().map(|a| a.to_string()).collect() } else { v4 };
+                (n, ips)
+            })
+        })
+        .collect();
+    let mut out = std::collections::BTreeMap::new();
+    for t in tasks {
+        if let Ok((n, mut ips)) = t.await {
+            ips.dedup();
+            if !ips.is_empty() {
+                out.insert(n, ips);
+            }
+        }
+    }
+    out
+}
+
+/// Whether Xray carries this profile's traffic (sing-box always stays in front).
+fn uses_xray(p: &Profile, s: &Settings) -> bool {
+    p.xray.is_some() && (p.outbound.is_null() || s.core == "xray")
 }
 
 fn new_profile(p: links::ParsedLink, sub_id: Option<String>) -> Profile {
@@ -182,6 +232,7 @@ fn new_profile(p: links::ParsedLink, sub_id: Option<String>) -> Profile {
         server: p.server,
         port: p.port,
         outbound: p.outbound,
+        xray: p.xray,
         country_src: country.as_ref().map(|_| "name".to_string()),
         country,
         sub_id,
@@ -290,7 +341,7 @@ async fn update_sub_inner(app: &AppHandle, sub_id: &str) -> Result<usize, String
         for pl in parsed {
             let mut p = new_profile(pl, Some(sub_id.to_string()));
             // Keep id, measured delay and country of servers that didn't change.
-            if let Some(o) = old.iter().find(|o| same_server(&o.outbound, &p.outbound)) {
+            if let Some(o) = old.iter().find(|o| same_server(&o.outbound, &o.xray, &p.outbound, &p.xray)) {
                 p.id = o.id.clone();
                 p.delay = o.delay;
                 if o.country_src.as_deref() == Some("exit") || p.country.is_none() {
@@ -352,7 +403,7 @@ async fn import_text(app: AppHandle, text: String) -> Result<ImportResult, Strin
             match links::parse_link(&item) {
                 Ok(p) => {
                     let mut s = st.store.lock().unwrap();
-                    if s.profiles.iter().any(|x| same_server(&x.outbound, &p.outbound)) {
+                    if s.profiles.iter().any(|x| same_server(&x.outbound, &x.xray, &p.outbound, &p.xray)) {
                         errors.push(format!("«{}» قبلاً اضافه شده", p.name));
                         continue;
                     }
@@ -528,6 +579,10 @@ fn do_disconnect(app: &AppHandle) {
     if let Some(mut c) = st.core.lock().unwrap().take() {
         c.kill();
     }
+    if let Some(mut c) = st.xray_core.lock().unwrap().take() {
+        c.kill();
+    }
+    *st.engine.lock().unwrap() = None;
     winsys::restore_system_proxy();
     *st.connected_id.lock().unwrap() = None;
     *st.connected_at.lock().unwrap() = None;
@@ -562,20 +617,68 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     let run_id = st.generation.fetch_add(1, Ordering::SeqCst) + 1;
     set_phase(&app, Phase::Connecting, None);
 
+    let run = st.run_dir();
+    let via_xray = uses_xray(&profile, &settings);
+    let fail = |app: &AppHandle, msg: String| -> Result<(), String> {
+        app.state::<App>().push_log(msg.clone());
+        do_disconnect(app);
+        set_phase(app, Phase::Off, Some(msg.clone()));
+        Err(msg)
+    };
+    let proxy_outbound = if via_xray {
+        // Xray carries the protocol behind a local SOCKS port; sing-box stays in
+        // front for TUN, routing, DNS and stats.
+        let socks = core::free_port();
+        let xpath = run.join("xray.json");
+        let xob = profile.xray.as_ref().unwrap();
+        let mut xcfg = xray::client_config(xob, socks, settings.tls_fragment);
+        // Resolved now, while the tunnel is not up yet (see xray::add_hosts).
+        let hosts = resolve_names(xray::server_names([xob])).await;
+        if !xray::server_names([xob]).is_empty() && hosts.is_empty() {
+            return fail(&app, format!("آدرس سرور «{}» پیدا نشد (DNS).", xray::server_address(xob).unwrap_or("")));
+        }
+        xray::add_hosts(&mut xcfg, &hosts);
+        std::fs::write(&xpath, serde_json::to_vec_pretty(&xcfg).unwrap()).map_err(|e| e.to_string())?;
+        if let Err(e) = xray::check(&st.xray_exe(), &xpath) {
+            return fail(&app, format!("کانفیگ Xray این سرور معتبر نیست: {e}"));
+        }
+        let logs_app = app.clone();
+        let xp = match core::spawn_xray(&st.xray_exe(), &xpath, move |line| {
+            let line = format!("[xray] {line}");
+            logs_app.state::<App>().push_log(line.clone());
+            let _ = logs_app.emit("log", line);
+        }) {
+            Ok(x) => x,
+            Err(e) => return fail(&app, e),
+        };
+        *st.xray_core.lock().unwrap() = Some(xp);
+        if let Err(e) = core::wait_ports(&st.xray_core, &[socks]).await {
+            if st.generation.load(Ordering::SeqCst) != run_id {
+                return Ok(());
+            }
+            let tail: Vec<String> = st.logs.lock().unwrap().iter().rev().take(2).cloned().collect();
+            return fail(&app, format!("{e}. {}", tail.into_iter().rev().collect::<Vec<_>>().join(" | ")));
+        }
+        if st.generation.load(Ordering::SeqCst) != run_id {
+            return Ok(());
+        }
+        xray::socks_outbound(socks)
+    } else if profile.outbound.is_null() {
+        return fail(&app, "این سرور فقط با Xray کار می‌کند ولی کانفیگ Xray ندارد".into());
+    } else {
+        profile.outbound.clone()
+    };
+
     let clash_port = core::free_port();
     let secret = core::random_secret();
     let (geoip, geosite) = st.rule_paths();
-    let cfg = config::build(&profile.outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret);
-    let run = st.run_dir();
+    let cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray);
     let cfg_path = run.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
 
     let exe = st.singbox();
     if let Err(e) = core::check(&exe, &cfg_path, &run) {
-        let msg = format!("کانفیگ این سرور معتبر نیست: {e}");
-        st.push_log(msg.clone());
-        set_phase(&app, Phase::Off, Some(msg.clone()));
-        return Err(msg);
+        return fail(&app, format!("کانفیگ این سرور معتبر نیست: {e}"));
     }
 
     let logs_app = app.clone();
@@ -584,10 +687,11 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         st.push_log(line.clone());
         let _ = logs_app.emit("log", line);
     })
-    .map_err(|e| {
-        set_phase(&app, Phase::Off, Some(e.clone()));
-        e
-    })?;
+;
+    let core_proc = match core_proc {
+        Ok(c) => c,
+        Err(e) => return fail(&app, e),
+    };
     *st.core.lock().unwrap() = Some(core_proc);
 
     if let Err(e) = core::wait_ready(&st.core, clash_port, &secret).await {
@@ -611,6 +715,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     }
     *st.connected_id.lock().unwrap() = Some(profile.id.clone());
     *st.connected_at.lock().unwrap() = Some(now_secs());
+    *st.engine.lock().unwrap() = Some(if via_xray { "Xray" } else { "sing-box" }.into());
     set_phase(&app, Phase::On, None);
 
     spawn_stats(app.clone(), run_id, clash_port, secret);
@@ -628,10 +733,13 @@ fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String) {
                 return;
             }
             let alive = st.core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(false);
-            if !alive {
+            // No Xray process means this connection doesn't use one.
+            let xray_alive = st.xray_core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(true);
+            if !alive || !xray_alive {
                 let tail: Vec<String> = st.logs.lock().unwrap().iter().rev().take(2).cloned().collect();
+                let which = if alive { "Xray" } else { "هسته sing-box" };
                 do_disconnect(&app);
-                set_phase(&app, Phase::Off, Some(format!("هسته به‌طور غیرمنتظره بسته شد. {}", tail.join(" | "))));
+                set_phase(&app, Phase::Off, Some(format!("{which} به‌طور غیرمنتظره بسته شد. {}", tail.join(" | "))));
                 return;
             }
             if let Some((up, down)) = core::traffic_totals(port, &secret).await {
@@ -699,26 +807,83 @@ fn disconnect(app: AppHandle) {
 #[tauri::command]
 async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), String> {
     let st = app.state::<App>();
-    let targets: Vec<(String, Value)> = {
+    // sing-box targets: (id, outbound). Xray targets: (id, Xray outbound).
+    let (mut targets, xray_targets): (Vec<(String, Value)>, Vec<(String, Value)>) = {
         let s = st.store.lock().unwrap();
-        s.profiles
-            .iter()
-            .filter(|p| ids.as_ref().map_or(true, |ids| ids.contains(&p.id)))
-            .map(|p| (p.id.clone(), p.outbound.clone()))
-            .collect()
+        let mut sb = vec![];
+        let mut xr = vec![];
+        for p in s.profiles.iter().filter(|p| ids.as_ref().map_or(true, |ids| ids.contains(&p.id))) {
+            if uses_xray(p, &s.settings) {
+                xr.push((p.id.clone(), p.xray.clone().unwrap()));
+            } else if !p.outbound.is_null() {
+                sb.push((p.id.clone(), p.outbound.clone()));
+            }
+        }
+        (sb, xr)
     };
-    if targets.is_empty() {
+    if targets.is_empty() && xray_targets.is_empty() {
         return Ok(());
     }
     let exe = st.singbox();
     let run = st.run_dir();
+    let mut bad: Vec<String> = vec![];
+
+    // Xray profiles: one Xray process with a SOCKS port per profile, and
+    // sing-box measures through those ports like any other outbound.
+    let mut xray_holder: Option<Mutex<Option<core::Core>>> = None;
+    if !xray_targets.is_empty() {
+        let xexe = st.xray_exe();
+        let xpath = run.join("xray-tester.json");
+        let fragment = st.store.lock().unwrap().settings.tls_fragment;
+        let mut used = std::collections::HashSet::new();
+        let with_ports: Vec<(String, u16, Value)> = xray_targets
+            .into_iter()
+            .map(|(id, ob)| {
+                let mut p = core::free_port();
+                while !used.insert(p) {
+                    p = core::free_port();
+                }
+                (id, p, ob)
+            })
+            .collect();
+        let hosts = resolve_names(xray::server_names(with_ports.iter().map(|(_, _, o)| o))).await;
+        let write = |list: &[&(String, u16, Value)]| {
+            let l: Vec<(u16, Value)> = list.iter().map(|(_, p, o)| (*p, o.clone())).collect();
+            let mut cfg = xray::tester_config(&l, fragment);
+            xray::add_hosts(&mut cfg, &hosts);
+            std::fs::write(&xpath, serde_json::to_vec(&cfg).unwrap())
+        };
+        let mut good: Vec<&(String, u16, Value)> = with_ports.iter().collect();
+        write(&good).map_err(|e| e.to_string())?;
+        if xray::check(&xexe, &xpath).is_err() {
+            good.clear();
+            for t in &with_ports {
+                write(&[t]).map_err(|e| e.to_string())?;
+                if xray::check(&xexe, &xpath).is_ok() {
+                    good.push(t);
+                } else {
+                    bad.push(t.0.clone());
+                }
+            }
+            write(&good).map_err(|e| e.to_string())?;
+        }
+        if !good.is_empty() {
+            let holder = Mutex::new(Some(core::spawn_xray(&xexe, &xpath, |_| {})?));
+            let ports: Vec<u16> = good.iter().map(|t| t.1).collect();
+            core::wait_ports(&holder, &ports).await?;
+            for (id, port, _) in good {
+                targets.push((id.clone(), xray::socks_outbound(*port)));
+            }
+            xray_holder = Some(holder);
+        }
+    }
+
     let port = core::free_port();
     let secret = core::random_secret();
     let path = run.join("tester.json");
 
     // Drop outbounds sing-box rejects so one bad config doesn't break the rest.
     let mut good = targets.clone();
-    let mut bad = vec![];
     let write = |list: &[(String, Value)]| std::fs::write(&path, serde_json::to_vec(&config::build_tester(list, port, &secret)).unwrap());
     write(&good).map_err(|e| e.to_string())?;
     if core::check(&exe, &path, &run).is_err() {
@@ -759,6 +924,7 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
         results.extend(measured);
         drop(holder);
     }
+    drop(xray_holder);
     {
         let mut s = st.store.lock().unwrap();
         for (id, d) in results {
@@ -871,6 +1037,8 @@ pub fn run() {
                 res_dir,
                 store: Mutex::new(store),
                 core: Mutex::new(None),
+                xray_core: Mutex::new(None),
+                engine: Mutex::new(None),
                 phase: Mutex::new(Phase::Off),
                 error: Mutex::new(None),
                 connected_id: Mutex::new(None),

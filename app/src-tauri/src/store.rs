@@ -12,7 +12,12 @@ pub struct Profile {
     pub protocol: String,
     pub server: String,
     pub port: u16,
+    /// sing-box outbound; null when only Xray can run this profile.
+    #[serde(default)]
     pub outbound: Value,
+    /// Xray outbound, when Xray can run this profile.
+    #[serde(default)]
+    pub xray: Option<Value>,
     #[serde(default)]
     pub country: Option<String>,
     /// "name", "ip" or "exit" — how the country was found.
@@ -59,10 +64,15 @@ impl Store {
     }
 
     pub fn load(dir: &Path) -> Store {
-        std::fs::read(Self::path(dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Ok(bytes) = std::fs::read(Self::path(dir)) else { return Store::default() };
+        match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                // Never silently lose the user's servers: keep the unreadable file.
+                let _ = std::fs::copy(Self::path(dir), dir.join(format!("store.broken-{}.json", now_secs())));
+                Store::default()
+            }
+        }
     }
 
     /// Writes atomically (temp file + rename) so a crash can't corrupt it.
