@@ -15,12 +15,12 @@ const snap: any = {
   settings: { mode: "proxy", bypass_iran: true, tls_fragment: false, remote_dns: "cloudflare", mixed_port: 10820, allow_lan: false, auto_connect: false, core: "auto", lang: "en", lang_chosen: false, theme: "dark" },
   subs: [{ id: "s1", name: "سرویس من", url: "https://x", updated_at: Math.floor(Date.now() / 1000) - 3600, upload: 2e9, download: 18e9, total: 50e9, expire: Math.floor(Date.now() / 1000) + 86400 * 12 }],
   profiles: [
-    { id: "a", name: "🇳🇱 Netherlands-1", protocol: "VLESS", server: "nl1.example.com", port: 443, country: "NL", sub_id: "s1", delay: 182, outbound: null, xray: {} },
+    { id: "a", name: "🇳🇱 Netherlands-1", protocol: "VLESS", server: "nl1.example.com", port: 443, country: "NL", sub_id: "s1", delay: 182, outbound: null, xray: {}, link: "vless://b831381d-6324-4d53-ad4f-8cda48b30811@nl1.example.com:443?type=xhttp&security=reality&pbk=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw&sid=6ba85179e30d4fc2&sni=www.speedtest.net&fp=chrome&path=%2Fapi&mode=auto#%F0%9F%87%B3%F0%9F%87%B1%20Netherlands-1" },
     { id: "b", name: "🇳🇱 Netherlands-2", protocol: "VLESS", server: "nl2.example.com", port: 443, country: "NL", sub_id: "s1", delay: 240 },
     { id: "c", name: "🇩🇪 Germany Reality", protocol: "VLESS", server: "de.example.com", port: 443, country: "DE", sub_id: "s1", delay: 310 },
     { id: "d", name: "Finland TUIC", protocol: "TUIC", server: "fi.example.com", port: 443, country: "FI", sub_id: "s1", delay: 520 },
     { id: "e", name: "US Trojan", protocol: "Trojan", server: "us.example.com", port: 443, country: "US", sub_id: "s1", delay: 1290 },
-    { id: "g", name: "SSH آلمان", protocol: "SSH", server: "ssh.example.com", port: 22, country: "DE", sub_id: null, delay: 95, outbound: { type: "ssh" }, udpgw: 7300 },
+    { id: "g", name: "SSH آلمان", protocol: "SSH", server: "ssh.example.com", port: 22, country: "DE", sub_id: null, delay: 95, outbound: { type: "ssh" }, udpgw: 7300, link: "ssh://ali:secret@ssh.example.com:22?udpgw=7300#SSH" },
     { id: "f", name: "ترکیه شخصی", protocol: "Shadowsocks", server: "1.2.3.4", port: 8388, country: "TR", sub_id: null, delay: -1 },
   ],
   countries,
@@ -33,7 +33,7 @@ export function installMock() {
       if (snap.phase !== "off" && args.id !== snap.selected) throw "برای تغییر سرور اول «قطع اتصال» را بزن";
       snap.selected = args.id; setTimeout(() => emit("snapshot", { ...snap })); return null;
     }
-    if (cmd === "set_udpgw") { const p = snap.profiles.find((x: any) => x.id === args.id); if (p) p.udpgw = args.port; setTimeout(() => emit("snapshot", { ...snap })); return null; }
+    if (cmd === "update_profile") { const p = snap.profiles.find((x: any) => x.id === args.id); if (p) { if (args.name) p.name = args.name; if (args.link) p.link = args.link; } setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "connect" || cmd === "disconnect") { snap.phase = cmd === "connect" ? "on" : "off"; setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "save_settings") { snap.settings = args.settings; setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "plugin:autostart|is_enabled") return false;

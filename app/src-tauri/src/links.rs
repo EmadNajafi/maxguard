@@ -20,6 +20,9 @@ pub struct ParsedLink {
     /// SSH only: badvpn-udpgw port on the server, for UDP (games, calls).
     #[serde(default)]
     pub udpgw: Option<u16>,
+    /// The share link this came from (set by `parse_link`), kept for editing.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
@@ -251,6 +254,7 @@ fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw: None,
+        link: None,
     })
 }
 
@@ -282,6 +286,7 @@ fn parse_trojan(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw: None,
+        link: None,
     })
 }
 
@@ -348,6 +353,7 @@ fn parse_vmess(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw: None,
+        link: None,
     })
 }
 
@@ -402,6 +408,7 @@ fn parse_ss(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw: None,
+        link: None,
     })
 }
 
@@ -463,6 +470,7 @@ fn parse_hy2(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw: None,
+        link: None,
     })
 }
 
@@ -498,6 +506,7 @@ fn parse_tuic(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw: None,
+        link: None,
     })
 }
 
@@ -549,6 +558,7 @@ fn parse_ssh(rest: &str) -> Result<ParsedLink, String> {
         outbound: ob,
         xray: None,
         udpgw,
+        link: None,
     })
 }
 
@@ -572,6 +582,12 @@ pub(crate) fn parse_singbox(link: &str) -> Result<ParsedLink, String> {
 /// links only Xray understands (XHTTP, mKCP, VLESS Encryption) get a null
 /// sing-box outbound and run through Xray.
 pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
+    let mut p = parse_link_inner(link)?;
+    p.link = Some(link.trim().to_string());
+    Ok(p)
+}
+
+fn parse_link_inner(link: &str) -> Result<ParsedLink, String> {
     let sb = parse_singbox(link);
     let is_xray_scheme = link.trim().split_once("://").map(|(s, _)| matches!(s.to_lowercase().as_str(), "vless" | "vmess" | "trojan" | "ss")).unwrap_or(false);
     let xr = if is_xray_scheme { Some(crate::xray::parse(link)) } else { None };
@@ -592,6 +608,7 @@ pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
             outbound: Value::Null,
             xray: Some(x.outbound),
             udpgw: None,
+            link: None,
         }),
         (Err(e), Some(Err(xe))) if e.contains("sing-box") => Err(xe),
         (Err(e), _) => Err(e),
@@ -620,6 +637,32 @@ pub fn subscription_lines(body: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The config editor (app/src/linkedit.ts) splits a link into fields and
+    /// joins them again; unchanged, the result must parse to the same config.
+    /// Run with LINK_PAIRS=<file of "original\trebuilt" lines> … -- --ignored.
+    #[test]
+    #[ignore]
+    fn editor_round_trip() {
+        let pairs = std::fs::read_to_string(std::env::var("LINK_PAIRS").unwrap()).unwrap();
+        let mut bad = vec![];
+        let mut n = 0;
+        for line in pairs.lines() {
+            let (a, b) = line.split_once('\t').unwrap();
+            n += 1;
+            match (super::parse_link(a), super::parse_link(b)) {
+                (Ok(x), Ok(y)) => {
+                    if (x.name.as_str(), &x.protocol, &x.server, x.port, &x.outbound, &x.xray, x.udpgw) != (y.name.as_str(), &y.protocol, &y.server, y.port, &y.outbound, &y.xray, y.udpgw) {
+                        bad.push(format!("DIFF\n  {a}\n  {b}\n  {}\n  {}", x.outbound, y.outbound));
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (x, y) => bad.push(format!("RESULT {:?} vs {:?}\n  {a}\n  {b}", x.map(|_| ()), y.map(|_| ()))),
+            }
+        }
+        assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
+        println!("{n} links round-trip unchanged");
+    }
+
     #[test]
     fn ssh_links() {
         let p = super::parse_link("ssh://ali:p%40ss%3Aw0rd@ssh.example.com:2222#My%20SSH").unwrap();
@@ -636,6 +679,7 @@ mod tests {
         assert!(super::parse_link("ssh://root@1.2.3.4:22").is_err());
         assert!(super::is_link("ssh://a:b@c:22"));
         assert_eq!(p.udpgw, None);
+        assert_eq!(p.link.as_deref(), Some("ssh://ali:p%40ss%3Aw0rd@ssh.example.com:2222#My%20SSH"));
         let g = super::parse_link("ssh://a:b@c:22?udpgw=7300").unwrap();
         assert_eq!(g.udpgw, Some(7300));
         assert!(g.outbound.get("udpgw").is_none());

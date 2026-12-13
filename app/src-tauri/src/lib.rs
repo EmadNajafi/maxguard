@@ -243,6 +243,7 @@ fn new_profile(p: links::ParsedLink, sub_id: Option<String>) -> Profile {
         outbound: p.outbound,
         xray: p.xray,
         udpgw: p.udpgw,
+        link: p.link,
         country_src: country.as_ref().map(|_| "name".to_string()),
         country,
         sub_id,
@@ -532,21 +533,80 @@ fn rename_profile(app: AppHandle, id: String, name: String) {
     emit_snapshot(&app);
 }
 
-/// SSH only: badvpn-udpgw port on the server (None or 0 = off). Used from the next connection.
+/// Saves an edited config. With `link`, the config is rebuilt from that share
+/// link (same parser as importing); without one (configs added before links
+/// were kept), only the name, address and port change. Used from the next connection.
 #[tauri::command]
-fn set_udpgw(app: AppHandle, id: String, port: Option<u16>) -> Result<(), String> {
+fn update_profile(app: AppHandle, id: String, name: String, link: Option<String>, server: Option<String>, port: Option<u16>) -> Result<(), String> {
     let st = app.state::<App>();
     {
         let mut s = st.store.lock().unwrap();
-        let p = s.profiles.iter_mut().find(|p| p.id == id).ok_or_else(|| tr!("سرور پیدا نشد", "Server not found"))?;
-        if p.outbound["type"] != "ssh" {
-            return Err(tr!("UDPGW فقط برای اکانت SSH است", "UDPGW is only for SSH accounts"));
+        let parsed = match link.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            Some(l) => Some(links::parse_link(l)?),
+            None => None,
+        };
+        if let Some(pl) = &parsed {
+            if s.profiles.iter().any(|x| x.id != id && same_server(&x.outbound, &x.xray, &pl.outbound, &pl.xray)) {
+                return Err(tr!("این کانفیگ قبلاً اضافه شده", "This config is already added"));
+            }
         }
-        p.udpgw = port.filter(|p| *p != 0);
+        let p = s.profiles.iter_mut().find(|p| p.id == id).ok_or_else(|| tr!("سرور پیدا نشد", "Server not found"))?;
+        let old_server = p.server.clone();
+        match parsed {
+            Some(pl) => {
+                p.protocol = pl.protocol;
+                p.server = pl.server;
+                p.port = pl.port;
+                p.outbound = pl.outbound;
+                p.xray = pl.xray;
+                p.udpgw = pl.udpgw;
+                p.link = pl.link;
+                if name.trim().is_empty() {
+                    p.name = pl.name;
+                }
+            }
+            None => {
+                let server = server.map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| p.server.clone());
+                let port = port.filter(|x| *x != 0).unwrap_or(p.port);
+                set_address(&mut p.outbound, &mut p.xray, &server, port);
+                p.server = server;
+                p.port = port;
+            }
+        }
+        if !name.trim().is_empty() {
+            p.name = name.trim().to_string();
+        }
+        p.delay = None;
+        if p.server != old_server && p.country_src.as_deref() != Some("manual") {
+            p.country = geo::from_name(&p.name).map(|c| c.to_string());
+            p.country_src = p.country.as_ref().map(|_| "name".to_string());
+        }
     }
     st.save();
     emit_snapshot(&app);
+    spawn_geo_fill(app.clone());
     Ok(())
+}
+
+/// Changes the server address and port in both cores' outbounds.
+fn set_address(outbound: &mut Value, xray: &mut Option<Value>, server: &str, port: u16) {
+    if outbound.is_object() {
+        outbound["server"] = json!(server);
+        outbound["server_port"] = json!(port);
+    }
+    if let Some(x) = xray.as_mut() {
+        let st = &mut x["settings"];
+        for list in ["vnext", "servers"] {
+            if let Some(Value::Object(first)) = st.get_mut(list).and_then(|v| v.get_mut(0)) {
+                first.insert("address".into(), json!(server));
+                first.insert("port".into(), json!(port));
+            }
+        }
+        if st.get("address").is_some() {
+            st["address"] = json!(server);
+            st["port"] = json!(port);
+        }
+    }
 }
 
 #[tauri::command]
@@ -1190,7 +1250,7 @@ pub fn run() {
             rename_subscription,
             delete_profile,
             rename_profile,
-            set_udpgw,
+            update_profile,
             set_profile_country,
             select_profile,
             save_settings,

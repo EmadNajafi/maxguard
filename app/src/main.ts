@@ -5,6 +5,7 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as autostartEnabled } from "@tauri-apps/plugin-autostart";
 import jsQR from "jsqr";
 import land from "./land.json";
+import { parseLink, buildLink, PARAM_OPTIONS, PARAM_LABELS, SS_METHODS, type LinkParts } from "./linkedit";
 import { t, setLang, getLang, countryNameEn, type Key, type Lang } from "./i18n";
 
 // ---------- types ----------
@@ -14,6 +15,7 @@ interface Profile {
   country?: string | null; country_src?: string | null; sub_id?: string | null; delay?: number | null;
   outbound?: unknown; xray?: unknown;
   udpgw?: number | null;
+  link?: string | null;
 }
 interface Sub {
   id: string; name: string; url: string; updated_at?: number | null; upload?: number | null;
@@ -334,8 +336,7 @@ function renderServers() {
       <span class="delay ${d.c}">${d.t}</span>
       <button class="iconbtn" data-act="test" data-id="${esc(p.id)}">${t("row.test")}</button>
       <button class="iconbtn" data-act="country" data-id="${esc(p.id)}">${t("row.country")}</button>
-      ${p.protocol === "SSH" ? `<button class="iconbtn" data-act="udpgw" data-id="${esc(p.id)}" title="${t("ssh.udpgw")}">UDPGW</button>` : ""}
-      <button class="iconbtn" data-act="rename" data-id="${esc(p.id)}">${t("row.rename")}</button>
+      <button class="iconbtn" data-act="edit" data-id="${esc(p.id)}">${t("row.edit")}</button>
       <button class="iconbtn danger" data-act="del" data-id="${esc(p.id)}">${t("btn.delete")}</button></div>`;
   };
   let html = "";
@@ -368,21 +369,7 @@ $("serverList").addEventListener("click", async (e) => {
     const id = btn.dataset.id!;
     const p = snap?.profiles.find((x) => x.id === id);
     if (btn.dataset.act === "del" && p && (await confirmModal(t("del.server.title"), t("del.server.text", { n: p.name }), t("btn.delete")))) call("delete_profile", { id });
-    if (btn.dataset.act === "udpgw" && p) {
-      const v = await promptModal(t("ssh.udpgwPrompt"), p.udpgw ? String(p.udpgw) : "");
-      if (v != null) {
-        const n = Number(v);
-        if (!Number.isInteger(n) || n < 0 || n > 65535) toast(t("ssh.udpgw") + ": 1–65535", true);
-        else {
-          try { await invoke("set_udpgw", { id, port: n || null }); toast(t("ssh.udpgwSaved")); }
-          catch (e) { handleError(String(e)); }
-        }
-      }
-    }
-    if (btn.dataset.act === "rename" && p) {
-      const n = await promptModal(t("rename.title"), p.name);
-      if (n) call("rename_profile", { id, name: n });
-    }
+    if (btn.dataset.act === "edit" && p) editProfile(p);
     if (btn.dataset.act === "test") { btn.textContent = "…"; await call("test_delays", { ids: [id] }); }
     if (btn.dataset.act === "country" && p) {
       const v = await promptModal(t("country.prompt"), p.country ?? "");
@@ -426,12 +413,119 @@ $("btnAddGo").onclick = async () => {
   $("addBox").classList.add("hidden");
 };
 // ---------- SSH account form ----------
-function sshModal() {
+// ---------- config editor ----------
+function editProfile(p: Profile) {
+  const parts = p.link ? parseLink(p.link) : null;
+  if (!parts) return basicEditModal(p);
+  if (parts.scheme === "ssh") return sshModal(p);
+  linkEditModal(p, parts);
+}
+
+const fieldHtml = (id: string, label: string, value: string, type = "text", extra = "") =>
+  `<label class="fld"><span>${esc(label)}</span><input type="${type}" id="${id}" value="${esc(value)}" ${extra} /></label>`;
+const LTR = 'dir="ltr" autocomplete="off" spellcheck="false"';
+
+/** Configs added before links were kept: name, address and port only. */
+function basicEditModal(p: Profile) {
+  const m = $("modal");
+  m.innerHTML = `<div class="box wide" role="dialog" aria-modal="true" aria-labelledby="mt">
+    <h3 id="mt">${t("edit.title")} <span class="tag">${esc(p.protocol)}</span></h3>
+    ${fieldHtml("eName", t("edit.name"), p.name)}
+    <div class="fld-row">${fieldHtml("eHost", t("ssh.host"), p.server, "text", LTR)}${fieldHtml("ePort", t("ssh.port"), String(p.port), "number", 'min="1" max="65535"')}</div>
+    <p class="small">${t("edit.legacy")}</p>
+    <div class="actions"><button class="primary" id="mOk">${t("btn.save")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
+  m.classList.remove("hidden");
+  $("mCancel").onclick = closeModal;
+  m.onkeydown = (e) => { if (e.key === "Escape") closeModal(); };
+  $("mOk").onclick = async () => {
+    const host = $<HTMLInputElement>("eHost").value.trim(), port = Number($<HTMLInputElement>("ePort").value);
+    if (!host || !(port >= 1 && port <= 65535)) return toast(t("edit.need"), true);
+    if (await saveEdit(p.id, $<HTMLInputElement>("eName").value, null, host, port)) closeModal();
+  };
+}
+
+/** VLESS, VMess, Trojan, Shadowsocks, Hysteria2 and TUIC: fields from the link. */
+function linkEditModal(p: Profile, parts: LinkParts) {
+  const m = $("modal");
+  const lang = getLang() === "en" ? 1 : 0;
+  const credFields: [string, Key, string][] =
+    parts.scheme === "ss" ? [["method", "edit.method", "text"], ["password", "edit.password", "text"]]
+    : parts.scheme === "tuic" ? [["id", "edit.id", "text"], ["password", "edit.password", "text"]]
+    : parts.scheme === "vless" || parts.scheme === "vmess" ? [["id", "edit.id", "text"]]
+    : [["password", "edit.password", "text"]];
+  const lists = Object.entries(PARAM_OPTIONS).map(([k, opts]) => `<datalist id="dl-${k}">${opts.map((o) => `<option value="${esc(o)}"></option>`).join("")}</datalist>`).join("")
+    + `<datalist id="dl-ssm">${SS_METHODS.map((o) => `<option value="${o}"></option>`).join("")}</datalist>`;
+  const paramRow = (k: string, v: string) => {
+    const label = PARAM_LABELS[k]?.[lang];
+    const list = PARAM_OPTIONS[k] ? `list="dl-${k}"` : "";
+    return `<div class="prow" data-k="${esc(k)}">
+      ${label ? `<span class="pk" title="${esc(k)}">${esc(label)}<small>${esc(k)}</small></span>` : `<input class="pk-in" placeholder="${t("edit.paramKey")}" value="${esc(k)}" ${LTR} />`}
+      <input class="pv" value="${esc(v)}" ${list} ${LTR} />
+      <button class="iconbtn danger" data-del title="${t("btn.delete")}">✕</button></div>`;
+  };
+  m.innerHTML = `<div class="box wide" role="dialog" aria-modal="true" aria-labelledby="mt">${lists}
+    <h3 id="mt">${t("edit.title")} <span class="tag">${esc(p.protocol)}</span></h3>
+    ${fieldHtml("eName", t("edit.name"), p.name)}
+    <div class="fld-row">${fieldHtml("eHost", t("ssh.host"), parts.host, "text", LTR)}${fieldHtml("ePort", t("ssh.port"), parts.port, "number", 'min="1" max="65535"')}</div>
+    ${credFields.map(([k, label]) => fieldHtml("eCred-" + k, t(label), parts.cred[k] ?? "", "text", LTR + (k === "method" ? ' list="dl-ssm"' : ""))).join("")}
+    <div class="psec"><div class="psec-h"><span>${t("edit.params")}</span><button class="iconbtn" id="eAddParam">${t("edit.addParam")}</button></div>
+      <div id="eParams">${parts.params.map(([k, v]) => paramRow(k, v)).join("")}</div></div>
+    <details class="adv"><summary>${t("edit.link")}</summary><textarea id="eLink" rows="4" dir="ltr" spellcheck="false"></textarea><p class="small">${t("edit.linkHint")}</p></details>
+    ${p.sub_id ? `<p class="small">${t("edit.subNote")}</p>` : ""}
+    <div class="actions"><button class="primary" id="mOk">${t("btn.save")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
+  m.classList.remove("hidden");
+  const linkBox = $<HTMLTextAreaElement>("eLink");
+  let rawEdited = false;
+  const collect = (): LinkParts => ({
+    scheme: parts.scheme,
+    name: $<HTMLInputElement>("eName").value.trim(),
+    host: $<HTMLInputElement>("eHost").value.trim(),
+    port: $<HTMLInputElement>("ePort").value.trim(),
+    cred: Object.fromEntries(credFields.map(([k]) => [k, $<HTMLInputElement>("eCred-" + k).value.trim()])),
+    params: [...m.querySelectorAll<HTMLElement>(".prow")].map((r) => [
+      r.querySelector<HTMLInputElement>(".pk-in")?.value.trim() ?? r.dataset.k ?? "",
+      r.querySelector<HTMLInputElement>(".pv")!.value,
+    ] as [string, string]).filter(([k]) => k),
+  });
+  const refresh = () => { if (!rawEdited) linkBox.value = buildLink(collect()); };
+  refresh();
+  m.querySelector(".box")!.addEventListener("input", (e) => { if (e.target === linkBox) rawEdited = true; else refresh(); });
+  m.querySelector(".box")!.addEventListener("click", (e) => {
+    const del = (e.target as HTMLElement).closest("[data-del]");
+    if (del) { del.closest(".prow")!.remove(); refresh(); }
+  });
+  $("eAddParam").onclick = () => {
+    $("eParams").insertAdjacentHTML("beforeend", paramRow("", ""));
+    $("eParams").querySelector<HTMLInputElement>(".prow:last-child .pk-in")?.focus();
+  };
+  $("mCancel").onclick = closeModal;
+  m.onkeydown = (e) => { if (e.key === "Escape") closeModal(); };
+  $("mOk").onclick = async () => {
+    const c = collect();
+    if (!rawEdited && (!c.host || !(+c.port >= 1 && +c.port <= 65535))) return toast(t("edit.need"), true);
+    if (await saveEdit(p.id, c.name, rawEdited ? linkBox.value.trim() : buildLink(c))) closeModal();
+  };
+}
+
+/** Saves an edited config; true when it worked (the modal stays open otherwise). */
+async function saveEdit(id: string, name: string, link: string | null, server?: string, port?: number): Promise<boolean> {
+  try {
+    await invoke("update_profile", { id, name, link, server: server ?? null, port: port ?? null });
+    toast(snap?.phase !== "off" && snap?.selected === id ? t("edit.savedNext") : t("edit.saved"));
+    return true;
+  } catch (e) {
+    handleError(String(e));
+    return false;
+  }
+}
+
+/** Add an SSH account, or edit one (`edit`) with its fields filled in. */
+function sshModal(edit?: Profile) {
   const m = $("modal");
   const field = (id: string, label: string, type = "text", extra = "") =>
     `<label class="fld"><span>${label}</span><input type="${type}" id="${id}" ${extra} /></label>`;
   m.innerHTML = `<div class="box wide" role="dialog" aria-modal="true" aria-labelledby="mt">
-    <h3 id="mt">${t("ssh.title")}</h3>
+    <h3 id="mt">${edit ? t("edit.title") : t("ssh.title")}</h3>
     <div class="fld-row">${field("sHost", t("ssh.host"), "text", 'dir="ltr" autocomplete="off" spellcheck="false"')}${field("sPort", t("ssh.port"), "number", 'value="22" min="1" max="65535"')}</div>
     ${field("sUser", t("ssh.user"), "text", 'dir="ltr" autocomplete="off" spellcheck="false"')}
     ${field("sPass", t("ssh.pass"), "password", 'dir="ltr" autocomplete="off"')}
@@ -444,9 +538,22 @@ function sshModal() {
     ${field("sGw", t("ssh.udpgw"), "number", 'min="1" max="65535" placeholder="7300"')}
     ${field("sName", t("ssh.name"))}
     <p class="small">${t("ssh.udpNote")}</p>
-    <div class="actions"><button class="primary" id="mOk">${t("add.go")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
+    <div class="actions"><button class="primary" id="mOk">${edit ? t("btn.save") : t("add.go")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
   m.classList.remove("hidden");
   const val = (id: string) => $<HTMLInputElement>(id).value.trim();
+  const set = (id: string, v: string | undefined) => { if (v != null) $<HTMLInputElement>(id).value = v; };
+  // Parameters this form doesn't show (e.g. a pinned host key) are kept as they are.
+  let extra: [string, string][] = [];
+  const old = edit?.link ? parseLink(edit.link) : null;
+  if (old) {
+    set("sHost", old.host); set("sPort", old.port || "22"); set("sUser", old.cred.user); set("sPass", old.cred.password);
+    set("sName", edit!.name);
+    const get = (k: string) => old.params.find(([x]) => x === k)?.[1];
+    const key = get("pk") ?? get("private_key");
+    if (key) { $<HTMLInputElement>("sUseKey").checked = true; $("sKeyBox").classList.remove("hidden"); $<HTMLTextAreaElement>("sKey").value = key; set("sKeyPass", get("pkp")); }
+    set("sGw", edit!.udpgw ? String(edit!.udpgw) : get("udpgw") ?? "");
+    extra = old.params.filter(([k]) => !["pk", "private_key", "pkp", "udpgw"].includes(k));
+  }
   $<HTMLInputElement>("sUseKey").onchange = (e) => $("sKeyBox").classList.toggle("hidden", !(e.target as HTMLInputElement).checked);
   $<HTMLInputElement>("sKeyFile").onchange = async (e) => {
     const f = (e.target as HTMLInputElement).files?.[0];
@@ -476,14 +583,19 @@ function sshModal() {
     const gw = val("sGw");
     if (gw && !(+gw >= 1 && +gw <= 65535)) return toast(t("ssh.udpgw") + ": 1–65535", true);
     if (gw) q.push("udpgw=" + gw);
+    for (const [k, v] of extra) q.push(enc(k) + "=" + enc(v));
     const name = val("sName");
     const link = `ssh://${enc(user)}${pass ? ":" + enc(pass) : ""}@${hostPart}:${port}${q.length ? "?" + q.join("&") : ""}${name ? "#" + enc(name) : ""}`;
+    if (edit) {
+      if (await saveEdit(edit.id, name, link)) closeModal();
+      return;
+    }
     closeModal();
     await importText(link);
   };
   $("sHost").focus();
 }
-$("btnSsh").onclick = sshModal;
+$("btnSsh").onclick = () => sshModal();
 
 $("btnPaste").onclick = async () => {
   try {

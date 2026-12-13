@@ -31,6 +31,9 @@ pub struct Profile {
     /// SSH only: badvpn-udpgw port on the server.
     #[serde(default)]
     pub udpgw: Option<u16>,
+    /// Share link, for editing (absent for configs added before 1.2.0).
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
