@@ -25,6 +25,12 @@ pub struct Settings {
     /// "auto": sing-box, and Xray only for links sing-box can't run.
     /// "xray": Xray for every link it supports (VLESS, VMess, Trojan, Shadowsocks).
     pub core: String,
+    /// UI and message language: "fa" or "en".
+    pub lang: String,
+    /// False until the user picks a language on first launch.
+    pub lang_chosen: bool,
+    /// "dark", "light" or "system".
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -38,6 +44,9 @@ impl Default for Settings {
             allow_lan: false,
             auto_connect: false,
             core: "auto".into(),
+            lang: "en".into(),
+            lang_chosen: false,
+            theme: "dark".into(),
         }
     }
 }
@@ -77,7 +86,7 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
         inbounds.push(json!({
             "type": "tun",
             "tag": "tun-in",
-            "interface_name": "Pol",
+            "interface_name": "MaxGuard",
             "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
             "mtu": 9000,
             "auto_route": true,

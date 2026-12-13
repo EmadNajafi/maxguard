@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Pol",
-  "mainBinaryName": "Pol",
-  "version": "1.1.1",
+  "productName": "MaxGuard",
+  "mainBinaryName": "MaxGuard",
+  "version": "1.2.0",
   "identifier": "com.pol.vpn",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,7 +15,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "پل",
+        "title": "MaxGuard",
         "width": 980,
         "height": 660,
         "minWidth": 820,
@@ -31,9 +31,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
-    "publisher": "Pol",
-    "shortDescription": "Pol VPN client",
+    "targets": [
+      "nsis"
+    ],
+    "publisher": "MaxGuard",
+    "shortDescription": "MaxGuard VPN client",
     "copyright": "sing-box (GPL-3.0) · Xray-core (MPL-2.0) · DB-IP Lite (CC BY 4.0) · Iran rules by Chocolate4U (GPL-3.0)",
     "resources": {
       "resources/sing-box.exe": "resources/sing-box.exe",
@@ -47,8 +49,12 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["Farsi", "English"],
-        "displayLanguageSelector": false
+        "languages": [
+          "Farsi",
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "installerHooks": "./windows/hooks.nsh"
       }
     },
     "icon": [

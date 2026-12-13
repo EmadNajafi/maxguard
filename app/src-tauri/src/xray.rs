@@ -118,8 +118,8 @@ fn stream(p: &Params, net: &str, security: &str, address: &str) -> Result<(Value
             }
             s.insert("kcpSettings".into(), k);
         }
-        "h2" | "http" | "quic" => return Err(format!("ترنسپورت {net} در Xray 26 حذف شده است")),
-        other => return Err(format!("ترنسپورت ناشناخته: {other}")),
+        "h2" | "http" | "quic" => return Err(tr!("ترنسپورت {net} در Xray 26 حذف شده است", "The {net} transport was removed in Xray 26")),
+        other => return Err(tr!("ترنسپورت ناشناخته: {other}", "Unknown transport: {other}")),
     }
 
     let mut insecure_unpinned = false;
@@ -151,7 +151,7 @@ fn stream(p: &Params, net: &str, security: &str, address: &str) -> Result<(Value
             let mut r = json!({
                 "serverName": p.get("sni").unwrap_or_else(|| address.to_string()),
                 "fingerprint": p.get("fp").filter(|f| f != "none").unwrap_or_else(|| "chrome".into()),
-                "publicKey": p.get("pbk").ok_or("کلید عمومی Reality (pbk) مشخص نشده")?,
+                "publicKey": p.get("pbk").ok_or_else(|| tr!("کلید عمومی Reality (pbk) مشخص نشده", "Reality public key (pbk) is missing"))?,
                 "shortId": p.get("sid").unwrap_or_default(),
             });
             if let Some(spx) = p.get("spx") {
@@ -163,7 +163,7 @@ fn stream(p: &Params, net: &str, security: &str, address: &str) -> Result<(Value
             s.insert("realitySettings".into(), r);
         }
         "" | "none" => {}
-        other => return Err(format!("امنیت ناشناخته: {other}")),
+        other => return Err(tr!("امنیت ناشناخته: {other}", "Unknown security: {other}")),
     }
     Ok((Value::Object(s), insecure_unpinned))
 }
@@ -181,14 +181,14 @@ fn finish(name: Option<String>, protocol: &str, server: String, port: u16, outbo
 
 fn guard_plain_vless(security: &str, encryption: &str, host: &str) -> Result<(), String> {
     if (security.is_empty() || security == "none") && (encryption.is_empty() || encryption == "none") && !is_private_host(host) {
-        return Err("Xray 26 اتصال VLESS بدون TLS را فقط برای آدرس‌های داخلی قبول می‌کند".into());
+        return Err(tr!("Xray 26 اتصال VLESS بدون TLS را فقط برای آدرس‌های داخلی قبول می‌کند", "Xray 26 accepts VLESS without TLS only for local addresses"));
     }
     Ok(())
 }
 
 fn parse_vless(rest: &str) -> Result<XrayLink, String> {
     let u = split_url(rest)?;
-    let uuid = pct(u.user.as_deref().ok_or("UUID مشخص نشده")?);
+    let uuid = pct(u.user.as_deref().ok_or_else(|| tr!("UUID مشخص نشده", "UUID is missing"))?);
     let port = parse_port(u.port.as_deref())?;
     let p = Params(u.query);
     let security = p.get("security").map(|s| s.to_lowercase()).unwrap_or_default();
@@ -209,7 +209,7 @@ fn parse_vless(rest: &str) -> Result<XrayLink, String> {
 
 fn parse_trojan(rest: &str) -> Result<XrayLink, String> {
     let u = split_url(rest)?;
-    let password = pct(u.user.as_deref().ok_or("رمز مشخص نشده")?);
+    let password = pct(u.user.as_deref().ok_or_else(|| tr!("رمز مشخص نشده", "Password is missing"))?);
     let port = parse_port(u.port.as_deref())?;
     let p = Params(u.query);
     let security = p.get("security").map(|s| s.to_lowercase()).unwrap_or_else(|| "tls".into());
@@ -224,13 +224,13 @@ fn parse_trojan(rest: &str) -> Result<XrayLink, String> {
 
 fn parse_vmess(rest: &str) -> Result<XrayLink, String> {
     let body = rest.split('#').next().unwrap_or(rest);
-    let bytes = decode_b64(body).ok_or("محتوای VMess قابل رمزگشایی نیست")?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "JSON داخل لینک VMess نامعتبر است".to_string())?;
+    let bytes = decode_b64(body).ok_or_else(|| tr!("محتوای VMess قابل رمزگشایی نیست", "Can't decode the VMess link"))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| tr!("JSON داخل لینک VMess نامعتبر است", "The JSON inside the VMess link is invalid"))?;
     let host = json_str(&v, "add");
     if host.is_empty() {
-        return Err("آدرس سرور خالی است".into());
+        return Err(tr!("آدرس سرور خالی است", "Server address is empty"));
     }
-    let port: u16 = json_str(&v, "port").parse().map_err(|_| "پورت نامعتبر".to_string())?;
+    let port: u16 = json_str(&v, "port").parse().map_err(|_| tr!("پورت نامعتبر", "Invalid port"))?;
     let net = json_str(&v, "net");
     let mut q = HashMap::new();
     for (k, key) in [("sni", "sni"), ("alpn", "alpn"), ("fp", "fp"), ("allowinsecure", "allowInsecure"), ("host", "host"), ("path", "path"), ("headertype", "type"), ("pcs", "pcs"), ("vcn", "vcn")] {
@@ -281,7 +281,7 @@ fn parse_vmess(rest: &str) -> Result<XrayLink, String> {
 fn parse_ss(link: &str) -> Result<XrayLink, String> {
     let sb = crate::links::parse_singbox(link)?;
     if sb.outbound.get("plugin").is_some() {
-        return Err("پلاگین Shadowsocks در Xray پشتیبانی نمی‌شود".into());
+        return Err(tr!("پلاگین Shadowsocks در Xray پشتیبانی نمی‌شود", "Shadowsocks plugins are not supported in Xray"));
     }
     let o = &sb.outbound;
     let ob = json!({
@@ -294,13 +294,13 @@ fn parse_ss(link: &str) -> Result<XrayLink, String> {
 
 pub fn parse(link: &str) -> Result<XrayLink, String> {
     let link = link.trim();
-    let (scheme, rest) = link.split_once("://").ok_or("این یک لینک کانفیگ نیست")?;
+    let (scheme, rest) = link.split_once("://").ok_or_else(|| tr!("این یک لینک کانفیگ نیست", "This is not a config link"))?;
     match scheme.to_lowercase().as_str() {
         "vless" => parse_vless(rest),
         "vmess" => parse_vmess(rest),
         "trojan" => parse_trojan(rest),
         "ss" => parse_ss(link),
-        other => Err(format!("پروتکل {other} در Xray استفاده نمی‌شود")),
+        other => Err(tr!("پروتکل {other} در Xray استفاده نمی‌شود", "Protocol {other} is not used with Xray")),
     }
 }
 
@@ -388,7 +388,7 @@ pub fn check(exe: &Path, config: &Path) -> Result<(), String> {
     cmd.args(["run", "-test", "-c"]).arg(config);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().map_err(|e| format!("اجرای Xray ممکن نشد: {e}"))?;
+    let out = cmd.output().map_err(|e| tr!("اجرای Xray ممکن نشد: {e}", "Couldn't run Xray: {e}"))?;
     if out.status.success() {
         return Ok(());
     }

@@ -1,4 +1,4 @@
-//! Parsing share links (vless://, vmess://, trojan://, ss://, hy2://, tuic://)
+//! Parsing share links (vless://, vmess://, trojan://, ss://, hy2://, tuic://, ssh://)
 //! into sing-box outbound objects.
 
 use base64::Engine;
@@ -59,7 +59,7 @@ pub(crate) fn split_url(rest: &str) -> Result<RawUrl, String> {
     };
     let hostport = hostport.split('/').next().unwrap_or("");
     let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
-        let (h, after) = stripped.split_once(']').ok_or("آدرس IPv6 نامعتبر است")?;
+        let (h, after) = stripped.split_once(']').ok_or_else(|| tr!("آدرس IPv6 نامعتبر است", "Invalid IPv6 address"))?;
         (h.to_string(), after.strip_prefix(':').map(|p| p.to_string()))
     } else {
         match hostport.rsplit_once(':') {
@@ -68,7 +68,7 @@ pub(crate) fn split_url(rest: &str) -> Result<RawUrl, String> {
         }
     };
     if host.is_empty() {
-        return Err("آدرس سرور خالی است".into());
+        return Err(tr!("آدرس سرور خالی است", "Server address is empty"));
     }
     let mut query = HashMap::new();
     for pair in query_str.split('&').filter(|p| !p.is_empty()) {
@@ -79,8 +79,8 @@ pub(crate) fn split_url(rest: &str) -> Result<RawUrl, String> {
 }
 
 pub(crate) fn parse_port(p: Option<&str>) -> Result<u16, String> {
-    let p = p.ok_or("پورت مشخص نشده")?;
-    p.trim().parse::<u16>().map_err(|_| format!("پورت نامعتبر: {p}"))
+    let p = p.ok_or_else(|| tr!("پورت مشخص نشده", "Port is missing"))?;
+    p.trim().parse::<u16>().map_err(|_| tr!("پورت نامعتبر: {p}", "Invalid port: {p}"))
 }
 
 pub(crate) fn truthy(v: Option<&String>) -> bool {
@@ -104,7 +104,7 @@ fn build_tls(q: &HashMap<String, String>, security: &str, host: &str, default_sn
     }
     if non_empty(q.get("pcs")).is_some() || non_empty(q.get("vcn")).is_some() {
         // Certificate pinning (Xray links) has no sing-box equivalent.
-        return Err("پین کردن گواهی (pcs) در sing-box پشتیبانی نمی‌شود".into());
+        return Err(tr!("پین کردن گواهی (pcs) در sing-box پشتیبانی نمی‌شود", "Certificate pinning (pcs) is not supported in sing-box"));
     }
     let mut tls = Map::new();
     tls.insert("enabled".into(), json!(true));
@@ -194,9 +194,9 @@ fn build_transport(net: &str, header_type: &str, host: Option<String>, path: Opt
             Ok(Some(t))
         }
         "quic" => Ok(Some(json!({"type": "quic"}))),
-        "xhttp" | "splithttp" => Err("ترنسپورت XHTTP در هسته sing-box پشتیبانی نمی‌شود".into()),
-        "kcp" | "mkcp" => Err("ترنسپورت mKCP در هسته sing-box پشتیبانی نمی‌شود".into()),
-        other => Err(format!("ترنسپورت ناشناخته: {other}")),
+        "xhttp" | "splithttp" => Err(tr!("ترنسپورت XHTTP در هسته sing-box پشتیبانی نمی‌شود", "The XHTTP transport is not supported in sing-box")),
+        "kcp" | "mkcp" => Err(tr!("ترنسپورت mKCP در هسته sing-box پشتیبانی نمی‌شود", "The mKCP transport is not supported in sing-box")),
+        other => Err(tr!("ترنسپورت ناشناخته: {other}", "Unknown transport: {other}")),
     }
 }
 
@@ -206,12 +206,12 @@ pub(crate) fn default_name(host: &str, port: u16) -> String {
 
 fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
     let u = split_url(rest)?;
-    let uuid = pct(u.user.as_deref().ok_or("UUID مشخص نشده")?);
+    let uuid = pct(u.user.as_deref().ok_or_else(|| tr!("UUID مشخص نشده", "UUID is missing"))?);
     let port = parse_port(u.port.as_deref())?;
     let q = &u.query;
     if let Some(enc) = non_empty(q.get("encryption")) {
         if enc != "none" {
-            return Err("VLESS Encryption در sing-box پشتیبانی نمی‌شود".into());
+            return Err(tr!("VLESS Encryption در sing-box پشتیبانی نمی‌شود", "VLESS Encryption is not supported in sing-box"));
         }
     }
     let security = q.get("security").map(|s| s.to_lowercase()).unwrap_or_default();
@@ -252,7 +252,7 @@ fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
 
 fn parse_trojan(rest: &str) -> Result<ParsedLink, String> {
     let u = split_url(rest)?;
-    let password = pct(u.user.as_deref().ok_or("رمز مشخص نشده")?);
+    let password = pct(u.user.as_deref().ok_or_else(|| tr!("رمز مشخص نشده", "Password is missing"))?);
     let port = parse_port(u.port.as_deref())?;
     let q = &u.query;
     let security = q.get("security").map(|s| s.to_lowercase()).unwrap_or_else(|| "tls".into());
@@ -290,13 +290,13 @@ pub(crate) fn json_str(v: &Value, k: &str) -> String {
 
 fn parse_vmess(rest: &str) -> Result<ParsedLink, String> {
     let body = rest.split('#').next().unwrap_or(rest);
-    let bytes = decode_b64(body).ok_or("محتوای VMess قابل رمزگشایی نیست")?;
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "JSON داخل لینک VMess نامعتبر است".to_string())?;
+    let bytes = decode_b64(body).ok_or_else(|| tr!("محتوای VMess قابل رمزگشایی نیست", "Can't decode the VMess link"))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| tr!("JSON داخل لینک VMess نامعتبر است", "The JSON inside the VMess link is invalid"))?;
     let host = json_str(&v, "add");
     if host.is_empty() {
-        return Err("آدرس سرور خالی است".into());
+        return Err(tr!("آدرس سرور خالی است", "Server address is empty"));
     }
-    let port: u16 = json_str(&v, "port").parse().map_err(|_| "پورت نامعتبر".to_string())?;
+    let port: u16 = json_str(&v, "port").parse().map_err(|_| tr!("پورت نامعتبر", "Invalid port"))?;
     let uuid = json_str(&v, "id");
     let aid: u32 = json_str(&v, "aid").parse().unwrap_or(0);
     let scy = json_str(&v, "scy");
@@ -353,23 +353,23 @@ fn parse_ss(rest: &str) -> Result<ParsedLink, String> {
     // Legacy form: ss://BASE64(method:password@host:port)
     let normalised = if !main.contains('@') {
         let b = main.split(['?', '/']).next().unwrap_or(main);
-        let dec = decode_b64(b).ok_or("لینک Shadowsocks قابل رمزگشایی نیست")?;
-        String::from_utf8(dec).map_err(|_| "لینک Shadowsocks نامعتبر است".to_string())?
+        let dec = decode_b64(b).ok_or_else(|| tr!("لینک Shadowsocks قابل رمزگشایی نیست", "Can't decode the Shadowsocks link"))?;
+        String::from_utf8(dec).map_err(|_| tr!("لینک Shadowsocks نامعتبر است", "Invalid Shadowsocks link"))?
     } else {
         main.to_string()
     };
     let u = split_url(&normalised)?;
-    let user = u.user.clone().ok_or("روش رمزنگاری و رمز مشخص نشده")?;
+    let user = u.user.clone().ok_or_else(|| tr!("روش رمزنگاری و رمز مشخص نشده", "Cipher and password are missing"))?;
     let userinfo = {
         let p = pct(&user);
         if p.contains(':') {
             p
         } else {
-            let dec = decode_b64(&user).ok_or("بخش رمز Shadowsocks نامعتبر است")?;
-            String::from_utf8(dec).map_err(|_| "بخش رمز Shadowsocks نامعتبر است".to_string())?
+            let dec = decode_b64(&user).ok_or_else(|| tr!("بخش رمز Shadowsocks نامعتبر است", "Invalid Shadowsocks password part"))?;
+            String::from_utf8(dec).map_err(|_| tr!("بخش رمز Shadowsocks نامعتبر است", "Invalid Shadowsocks password part"))?
         }
     };
-    let (method, password) = userinfo.split_once(':').ok_or("روش رمزنگاری نامعتبر است")?;
+    let (method, password) = userinfo.split_once(':').ok_or_else(|| tr!("روش رمزنگاری نامعتبر است", "Invalid cipher"))?;
     let port = parse_port(u.port.as_deref())?;
     let mut ob = json!({
         "type": "shadowsocks",
@@ -383,7 +383,7 @@ fn parse_ss(rest: &str) -> Result<ParsedLink, String> {
         let name = match name {
             "simple-obfs" | "obfs-local" => "obfs-local",
             "v2ray-plugin" => "v2ray-plugin",
-            other => return Err(format!("پلاگین Shadowsocks پشتیبانی نمی‌شود: {other}")),
+            other => return Err(tr!("پلاگین Shadowsocks پشتیبانی نمی‌شود: {other}", "Shadowsocks plugin not supported: {other}")),
         };
         ob["plugin"] = json!(name);
         ob["plugin_opts"] = json!(opts);
@@ -417,7 +417,7 @@ fn parse_hy2(rest: &str) -> Result<ParsedLink, String> {
             }
         }
     }
-    let port = first.ok_or("پورت نامعتبر")?;
+    let port = first.ok_or_else(|| tr!("پورت نامعتبر", "Invalid port"))?;
     if let Some(mp) = non_empty(q.get("mport")) {
         for part in mp.split(',') {
             let r = part.replace('-', ":");
@@ -461,7 +461,7 @@ fn parse_hy2(rest: &str) -> Result<ParsedLink, String> {
 fn parse_tuic(rest: &str) -> Result<ParsedLink, String> {
     let u = split_url(rest)?;
     let q = &u.query;
-    let user = pct(u.user.as_deref().ok_or("UUID مشخص نشده")?);
+    let user = pct(u.user.as_deref().ok_or_else(|| tr!("UUID مشخص نشده", "UUID is missing"))?);
     let (uuid, password) = user.split_once(':').unwrap_or((user.as_str(), ""));
     let port = parse_port(u.port.as_deref())?;
     let mut ob = json!({
@@ -492,10 +492,55 @@ fn parse_tuic(rest: &str) -> Result<ParsedLink, String> {
     })
 }
 
+/// `ssh://user:password@host:port#name`. A private key can be given instead of
+/// (or with) the password as `?pk=<percent-encoded PEM>`, its passphrase as
+/// `pkp`, and a pinned host key as `hostkey` (e.g. "ssh-ed25519 AAAA…").
+fn parse_ssh(rest: &str) -> Result<ParsedLink, String> {
+    let u = split_url(rest)?;
+    let q = &u.query;
+    let userinfo = u.user.as_deref().ok_or_else(|| tr!("نام کاربری SSH مشخص نشده", "SSH username is missing"))?;
+    let (user, password) = match userinfo.split_once(':') {
+        Some((a, b)) => (pct(a), pct(b)),
+        None => (pct(userinfo), String::new()),
+    };
+    if user.is_empty() {
+        return Err(tr!("نام کاربری SSH مشخص نشده", "SSH username is missing"));
+    }
+    let key = non_empty(q.get("pk")).or_else(|| non_empty(q.get("private_key")));
+    if password.is_empty() && key.is_none() {
+        return Err(tr!("رمز عبور یا کلید SSH مشخص نشده", "SSH password or key is missing"));
+    }
+    let port = match u.port.as_deref() {
+        None | Some("") => 22,
+        p => parse_port(p)?,
+    };
+    let mut ob = json!({ "type": "ssh", "server": u.host, "server_port": port, "user": user });
+    if !password.is_empty() {
+        ob["password"] = json!(password);
+    }
+    if let Some(k) = key {
+        ob["private_key"] = json!(k.replace("\r\n", "\n"));
+        if let Some(pp) = non_empty(q.get("pkp")) {
+            ob["private_key_passphrase"] = json!(pp);
+        }
+    }
+    if let Some(hk) = non_empty(q.get("hostkey")) {
+        ob["host_key"] = json!([hk]);
+    }
+    Ok(ParsedLink {
+        name: u.name.unwrap_or_else(|| default_name(&u.host, port)),
+        protocol: "SSH".into(),
+        server: u.host,
+        port,
+        outbound: ob,
+        xray: None,
+    })
+}
+
 /// sing-box only.
 pub(crate) fn parse_singbox(link: &str) -> Result<ParsedLink, String> {
     let link = link.trim();
-    let (scheme, rest) = link.split_once("://").ok_or("این یک لینک کانفیگ نیست")?;
+    let (scheme, rest) = link.split_once("://").ok_or_else(|| tr!("این یک لینک کانفیگ نیست", "This is not a config link"))?;
     match scheme.to_lowercase().as_str() {
         "vless" => parse_vless(rest),
         "vmess" => parse_vmess(rest),
@@ -503,7 +548,8 @@ pub(crate) fn parse_singbox(link: &str) -> Result<ParsedLink, String> {
         "ss" => parse_ss(rest),
         "hy2" | "hysteria2" => parse_hy2(rest),
         "tuic" => parse_tuic(rest),
-        other => Err(format!("پروتکل {other} پشتیبانی نمی‌شود")),
+        "ssh" => parse_ssh(rest),
+        other => Err(tr!("پروتکل {other} پشتیبانی نمی‌شود", "Protocol {other} is not supported")),
     }
 }
 
@@ -538,7 +584,7 @@ pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
 
 pub fn is_link(s: &str) -> bool {
     let s = s.trim().to_lowercase();
-    ["vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://", "tuic://"]
+    ["vless://", "vmess://", "trojan://", "ss://", "hy2://", "hysteria2://", "tuic://", "ssh://"]
         .iter()
         .any(|p| s.starts_with(p))
 }
@@ -558,6 +604,23 @@ pub fn subscription_lines(body: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ssh_links() {
+        let p = super::parse_link("ssh://ali:p%40ss%3Aw0rd@ssh.example.com:2222#My%20SSH").unwrap();
+        assert_eq!((p.protocol.as_str(), p.port, p.name.as_str()), ("SSH", 2222, "My SSH"));
+        assert_eq!(p.outbound["type"], "ssh");
+        assert_eq!(p.outbound["user"], "ali");
+        assert_eq!(p.outbound["password"], "p@ss:w0rd");
+        assert!(p.xray.is_none());
+        // Port defaults to 22; a key works without a password.
+        let k = super::parse_link("ssh://root@1.2.3.4?pk=-----BEGIN%20KEY-----%0Aabc%0A-----END%20KEY-----").unwrap();
+        assert_eq!(k.port, 22);
+        assert_eq!(k.outbound["private_key"], "-----BEGIN KEY-----\nabc\n-----END KEY-----");
+        assert!(k.outbound.get("password").is_none());
+        assert!(super::parse_link("ssh://root@1.2.3.4:22").is_err());
+        assert!(super::is_link("ssh://a:b@c:22"));
+    }
+
     use super::*;
 
     #[test]

@@ -1,0 +1,179 @@
+// UI text in Persian and English. `t("key", { n: 3 })` fills {n}.
+export type Lang = "fa" | "en";
+
+const D = {
+  "nav.home": ["خانه", "Home"],
+  "nav.servers": ["سرورها", "Servers"],
+  "nav.settings": ["تنظیمات", "Settings"],
+  "nav.logs": ["گزارش", "Logs"],
+  "map.aria": ["نقشه سرورها", "Server map"],
+  "map.servers": ["{n} سرور", "{n} servers"],
+  "map.you": ["شما", "You"],
+
+  "btn.connect": ["اتصال", "Connect"],
+  "btn.disconnect": ["قطع اتصال", "Disconnect"],
+  "btn.cancel": ["لغو", "Cancel"],
+  "btn.close": ["بستن", "Close"],
+  "btn.save": ["ذخیره", "Save"],
+  "btn.dismiss": ["انصراف", "Cancel"],
+  "btn.delete": ["حذف", "Delete"],
+
+  "status.off": ["محافظت نشده", "Not protected"],
+  "status.connected": ["متصل", "Connected"],
+  "status.connectedTo": ["متصل به {c}", "Connected to {c}"],
+  "status.connecting": ["در حال اتصال…", "Connecting…"],
+  "status.reaching": ["برقراری ارتباط با {n}", "Reaching {n}"],
+  "status.failed": ["اتصال برقرار نشد", "Couldn't connect"],
+  "status.selected": ["سرور انتخابی: {n}", "Selected server: {n}"],
+  "status.pick": ["یک سرور انتخاب کن", "Pick a server"],
+  "status.addFirst": ["از بخش «سرورها» کانفیگ یا لینک سابسکریپشن اضافه کن", "Add a config or subscription link in Servers"],
+  "mode.tun": ["حالت TUN", "TUN mode"],
+  "mode.proxy": ["پراکسی سیستم", "System proxy"],
+  "ip.exit": ["IP خروجی", "Exit IP"],
+  "ip.yours": ["IP شما", "Your IP"],
+  "ip.checking": ["در حال بررسی IP خروجی…", "Checking exit IP…"],
+  "chips.testing": ["در حال تست…", "Testing…"],
+  "switch.locked": ["برای تغییر سرور اول «قطع اتصال» را بزن", "Disconnect first to switch servers"],
+  "chips.best": ["اتصال به سریع‌ترین", "Connect to fastest"],
+  "delay.invalid": ["نامعتبر", "Invalid"],
+  "delay.down": ["قطع", "Down"],
+  "country.unknown": ["نامشخص", "Unknown"],
+
+  "admin.title": ["حالت TUN دسترسی مدیر لازم دارد", "TUN mode needs administrator rights"],
+  "admin.text": [
+    "برای اینکه همه برنامه‌های ویندوز از VPN رد شوند، برنامه باید با دسترسی Administrator اجرا شود. یا می‌توانی حالت «پراکسی سیستم» را انتخاب کنی که این دسترسی را لازم ندارد.",
+    "To send every Windows app through the VPN, MaxGuard has to run as administrator. Or pick System proxy mode, which doesn't need it.",
+  ],
+  "admin.restart": ["اجرای مجدد با دسترسی مدیر", "Restart as administrator"],
+  "admin.useProxy": ["استفاده از پراکسی سیستم", "Use system proxy"],
+
+  "srv.add": ["افزودن کانفیگ یا ساب", "Add config or subscription"],
+  "srv.paste": ["از کلیپ‌بورد", "From clipboard"],
+  "srv.ssh": ["اکانت SSH", "SSH account"],
+  "ssh.title": ["افزودن اکانت SSH", "Add SSH account"],
+  "ssh.host": ["آدرس سرور", "Server address"],
+  "ssh.port": ["پورت", "Port"],
+  "ssh.user": ["نام کاربری", "Username"],
+  "ssh.pass": ["رمز عبور", "Password"],
+  "ssh.name": ["نام (اختیاری)", "Name (optional)"],
+  "ssh.useKey": ["ورود با کلید خصوصی", "Sign in with a private key"],
+  "ssh.key": ["متن کلید خصوصی (OpenSSH یا PEM)", "Private key text (OpenSSH or PEM)"],
+  "ssh.keyFile": ["انتخاب فایل کلید", "Choose key file"],
+  "ssh.keyPass": ["رمز کلید (اگر دارد)", "Key passphrase (if any)"],
+  "ssh.need": ["آدرس، نام کاربری و رمز عبور یا کلید لازم است", "Address, username and a password or key are required"],
+  "ssh.udpNote": ["SSH فقط ترافیک TCP را رد می‌کند؛ بیشتر برنامه‌ها مشکلی ندارند ولی بازی‌ها و تماس‌های صوتی ممکن است کار نکنند.", "SSH only carries TCP traffic: most apps work, but games and voice calls may not."],
+  "srv.qr": ["QR از تصویر", "QR from image"],
+  "srv.testAll": ["تست پینگ همه", "Test all"],
+  "srv.updateSubs": ["به‌روزرسانی ساب‌ها", "Update subscriptions"],
+  "add.go": ["افزودن", "Add"],
+  "add.hint": ["چند لینک را می‌توانی هر کدام در یک خط بگذاری.", "You can paste several links, one per line."],
+  "add.placeholder": ["vless://...   یا   https://sub.example.com/...", "vless://...   or   https://sub.example.com/..."],
+  "empty.title": ["هنوز سروری اضافه نکرده‌ای", "No servers yet"],
+  "empty.text": [
+    "لینک کانفیگ (vless، vmess، trojan، ss، hy2، tuic، ssh) یا لینک سابسکریپشن را با دکمه «افزودن» یا «از کلیپ‌بورد» وارد کن، یا با «اکانت SSH» اطلاعات SSH را بنویس.",
+    "Add a config link (vless, vmess, trojan, ss, hy2, tuic, ssh) or a subscription link with “Add” or “From clipboard”, or enter SSH details with “SSH account”.",
+  ],
+  "row.test": ["تست", "Test"],
+  "row.country": ["کشور", "Country"],
+  "row.rename": ["تغییر نام", "Rename"],
+  "sub.count": ["{n} سرور", "{n} servers"],
+  "sub.updated": [" · به‌روزرسانی {d}", " · updated {d}"],
+  "sub.usage": ["{u} از {t}", "{u} of {t}"],
+  "sub.daysLeft": ["{n} روز مانده", "{n} days left"],
+  "sub.expired": ["منقضی شده", "Expired"],
+  "sub.update": ["به‌روزرسانی", "Update"],
+  "singles": ["کانفیگ‌های تکی", "Single configs"],
+  "del.server.title": ["حذف سرور", "Delete server"],
+  "del.server.text": ["«{n}» حذف شود؟", "Delete “{n}”?"],
+  "del.sub.title": ["حذف سابسکریپشن", "Delete subscription"],
+  "del.sub.text": ["«{n}» و همه سرورهایش حذف شود؟", "Delete “{n}” and all its servers?"],
+  "rename.title": ["نام جدید", "New name"],
+  "rename.sub": ["نام سابسکریپشن", "Subscription name"],
+  "country.prompt": ["کد دو حرفی کشور (مثلاً DE، NL، US) — خالی برای تشخیص خودکار", "Two-letter country code (e.g. DE, NL, US); leave empty to detect it"],
+  "sub.got": ["{n} سرور دریافت شد", "Got {n} servers"],
+  "subs.none": ["سابسکریپشنی اضافه نشده", "No subscriptions added"],
+  "subs.updating": ["در حال به‌روزرسانی…", "Updating…"],
+  "import.empty": ["متنی برای افزودن پیدا نشد", "Nothing to add"],
+  "import.adding": ["در حال افزودن…", "Adding…"],
+  "import.added": ["{n} سرور اضافه شد", "Added {n} servers"],
+  "import.errors": [" · {n} مورد خطا: {e}", " · {n} errors: {e}"],
+  "import.nothing": ["چیزی اضافه نشد", "Nothing was added"],
+  "clip.empty": ["کلیپ‌بورد خالی است یا متن ندارد", "The clipboard is empty or has no text"],
+  "qr.none": ["QR کدی در این تصویر پیدا نشد", "No QR code found in this image"],
+
+  "set.connection": ["حالت اتصال", "Connection"],
+  "set.mode": ["نوع اتصال", "Mode"],
+  "set.modeHint": [
+    "پراکسی سیستم برای مرورگر و بیشتر برنامه‌ها کافی است. TUN همه ترافیک ویندوز (حتی بازی‌ها) را رد می‌کند.",
+    "System proxy covers browsers and most apps. TUN sends all Windows traffic, games included.",
+  ],
+  "set.core": ["هسته", "Core"],
+  "set.coreHint": [
+    "خودکار: sing-box، و Xray فقط برای کانفیگ‌هایی که sing-box نمی‌شناسد (XHTTP، mKCP). Xray: همه کانفیگ‌های VLESS، VMess، Trojan و Shadowsocks با Xray.",
+    "Auto: sing-box, and Xray only for configs sing-box can't run (XHTTP, mKCP). Xray: every VLESS, VMess, Trojan and Shadowsocks config runs on Xray.",
+  ],
+  "set.auto": ["خودکار", "Auto"],
+  "set.tunNote": ["حالت TUN دسترسی مدیر لازم دارد.", "TUN mode needs administrator rights."],
+  "set.routing": ["مسیریابی و ضدفیلتر", "Routing and anti-censorship"],
+  "set.bypass": ["سایت‌های ایرانی مستقیم", "Iranian sites direct"],
+  "set.bypassHint": ["سایت‌ها و IPهای ایران بدون VPN باز می‌شوند (سریع‌تر، و بانک‌ها مشکل نمی‌دهند).", "Iranian sites and IPs skip the VPN (faster, and banks keep working)."],
+  "set.frag": ["تکه‌تکه کردن TLS (Fragment)", "TLS fragment"],
+  "set.fragHint": ["اگر وصل نمی‌شوی امتحان کن؛ ممکن است کمی سرعت را کم کند.", "Try it if you can't connect; it may slow things down a little."],
+  "set.dns": ["DNS امن", "Secure DNS"],
+  "set.dnsHint": ["DNS از داخل تونل پرسیده می‌شود.", "DNS queries go through the tunnel."],
+  "set.app": ["برنامه", "App"],
+  "set.lang": ["زبان", "Language"],
+  "set.langHint": ["زبان برنامه و پیام‌ها.", "Language of the app and its messages."],
+  "set.theme": ["ظاهر", "Appearance"],
+  "set.themeHint": ["«سیستم» از تنظیم تیره یا روشن ویندوز پیروی می‌کند.", "“System” follows the Windows dark or light setting."],
+  "theme.dark": ["تیره", "Dark"],
+  "theme.light": ["روشن", "Light"],
+  "theme.system": ["سیستم", "System"],
+  "set.autostart": ["اجرا با روشن شدن ویندوز", "Start with Windows"],
+  "set.autostartHint": ["برنامه کنار ساعت ویندوز باز می‌شود.", "MaxGuard opens in the notification area."],
+  "set.autoConnect": ["اتصال خودکار هنگام باز شدن", "Connect on launch"],
+  "set.autoConnectHint": ["به آخرین سرور انتخابی وصل می‌شود.", "Connects to the last selected server."],
+  "set.port": ["پورت پراکسی محلی", "Local proxy port"],
+  "set.portHint": ["HTTP و SOCKS روی 127.0.0.1", "HTTP and SOCKS on 127.0.0.1"],
+  "set.portRange": ["پورت باید بین 1024 و 65535 باشد", "The port must be between 1024 and 65535"],
+  "set.lan": ["اشتراک‌گذاری در شبکه محلی", "Share on local network"],
+  "set.lanHint": ["دستگاه‌های دیگر همین شبکه بتوانند از این پراکسی استفاده کنند.", "Let other devices on this network use the proxy."],
+  "set.about": ["درباره", "About"],
+  "set.aboutText": [
+    "MaxGuard ۱٫۲ · هسته‌های sing-box 1.14.9 (GPL-3.0) و Xray-core 26.11.9 (MPL-2.0) · پایگاه داده کشورها DB-IP Lite (CC BY 4.0، db-ip.com) · قوانین ایران از Chocolate4U/Iran-sing-box-rules (GPL-3.0) · نقشه از Natural Earth",
+    "MaxGuard 1.2 · sing-box 1.14.9 (GPL-3.0) and Xray-core 26.11.9 (MPL-2.0) cores · Country data DB-IP Lite (CC BY 4.0, db-ip.com) · Iran rules from Chocolate4U/Iran-sing-box-rules (GPL-3.0) · Map from Natural Earth",
+  ],
+
+  "logs.title": ["آخرین پیام‌های هسته‌ها", "Latest core messages"],
+  "logs.copy": ["کپی", "Copy"],
+  "logs.clear": ["پاک کردن نما", "Clear view"],
+  "logs.none": ["هنوز پیامی نیست.", "No messages yet."],
+  "copied": ["کپی شد", "Copied"],
+} as const;
+
+export type Key = keyof typeof D;
+let lang: Lang = "fa";
+
+export function setLang(l: Lang) {
+  lang = l;
+}
+export function getLang(): Lang {
+  return lang;
+}
+export function t(k: Key, vars?: Record<string, string | number>): string {
+  let s: string = D[k][lang === "en" ? 1 : 0];
+  if (vars) for (const [name, v] of Object.entries(vars)) s = s.split(`{${name}}`).join(String(v));
+  // English singular: "1 server", "1 day left", "Added 1 server".
+  if (lang === "en" && vars?.n === 1) s = s.replace(/\b(servers|days|errors)\b/, (w) => w.slice(0, -1));
+  return s;
+}
+
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+/** English country name for a two-letter code. */
+export function countryNameEn(code: string): string {
+  try {
+    return regionNames.of(code.toUpperCase()) ?? code.toUpperCase();
+  } catch {
+    return code.toUpperCase();
+  }
+}

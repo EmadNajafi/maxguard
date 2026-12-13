@@ -55,7 +55,7 @@ pub fn check(exe: &Path, config: &Path, workdir: &Path) -> Result<(), String> {
     cmd.args(["check", "-c"]).arg(config).arg("-D").arg(workdir);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().map_err(|e| format!("اجرای هسته ممکن نشد: {e}"))?;
+    let out = cmd.output().map_err(|e| tr!("اجرای هسته ممکن نشد: {e}", "Couldn't run the core: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -111,14 +111,14 @@ pub async fn wait_ports(core: &std::sync::Mutex<Option<Core>>, ports: &[u16]) ->
         {
             let mut g = core.lock().unwrap();
             if !g.as_mut().map(|c| c.alive()).unwrap_or(false) {
-                return Err("Xray بلافاصله بسته شد".into());
+                return Err(tr!("Xray بلافاصله بسته شد", "Xray exited right away"));
             }
         }
         if ports.iter().all(|p| std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], *p).into(), Duration::from_millis(300)).is_ok()) {
             return Ok(());
         }
         if start.elapsed() > Duration::from_secs(10) {
-            return Err("Xray در زمان مقرر آماده نشد".into());
+            return Err(tr!("Xray در زمان مقرر آماده نشد", "Xray wasn't ready in time"));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -130,7 +130,7 @@ fn spawn_cmd(mut cmd: Command, clash_port: u16, secret: String, on_line: impl Fn
         .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd.spawn().map_err(|e| format!("اجرای هسته ممکن نشد: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| tr!("اجرای هسته ممکن نشد: {e}", "Couldn't run the core: {e}"))?;
     let job = Job::new();
     if let Some(j) = &job {
         j.assign(&child);
@@ -161,7 +161,7 @@ pub async fn wait_ready(core: &std::sync::Mutex<Option<Core>>, port: u16, secret
         {
             let mut g = core.lock().unwrap();
             if !g.as_mut().map(|c| c.alive()).unwrap_or(false) {
-                return Err("هسته بلافاصله بسته شد".into());
+                return Err(tr!("هسته بلافاصله بسته شد", "The core exited right away"));
             }
         }
         let r = client
@@ -174,7 +174,7 @@ pub async fn wait_ready(core: &std::sync::Mutex<Option<Core>>, port: u16, secret
             return Ok(());
         }
         if start.elapsed() > Duration::from_secs(15) {
-            return Err("هسته در زمان مقرر آماده نشد".into());
+            return Err(tr!("هسته در زمان مقرر آماده نشد", "The core wasn't ready in time"));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }

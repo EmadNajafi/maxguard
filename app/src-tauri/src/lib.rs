@@ -1,3 +1,5 @@
+#[macro_use]
+mod i18n;
 mod config;
 mod core;
 mod geo;
@@ -20,7 +22,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
-const UA: &str = "v2rayN/7.0 Pol/1.0";
+const UA: &str = "v2rayN/7.0";
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct IpInfo {
@@ -57,7 +59,8 @@ pub struct App {
     logs: Arc<Mutex<VecDeque<String>>>,
     generation: AtomicU64,
     geodb: geo::GeoDb,
-    tray_toggle: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// Tray menu items: connect/disconnect, show, quit.
+    tray_items: Mutex<Vec<MenuItem<tauri::Wry>>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -127,8 +130,11 @@ fn emit_snapshot(app: &AppHandle) {
     let st = app.state::<App>();
     let _ = app.emit("snapshot", st.snapshot());
     let on = *st.phase.lock().unwrap() != Phase::Off;
-    if let Some(item) = st.tray_toggle.lock().unwrap().as_ref() {
-        let _ = item.set_text(if on { "قطع اتصال" } else { "اتصال" });
+    let items = st.tray_items.lock().unwrap();
+    if let [toggle, show, quit] = items.as_slice() {
+        let _ = toggle.set_text(if on { tr!("قطع اتصال", "Disconnect") } else { tr!("اتصال", "Connect") });
+        let _ = show.set_text(tr!("نمایش برنامه", "Show MaxGuard"));
+        let _ = quit.set_text(tr!("خروج", "Quit"));
     }
 }
 
@@ -289,7 +295,7 @@ struct ImportResult {
 /// answer that has links in it.
 async fn fetch_sub(url: &str, proxy_port: Option<u16>) -> Result<(String, Option<String>), String> {
     let mut first: Option<Result<(String, Option<String>), String>> = None;
-    for ua in [concat!("Pol/", env!("CARGO_PKG_VERSION")), UA] {
+    for ua in [concat!("MaxGuard/", env!("CARGO_PKG_VERSION")), UA] {
         let r = fetch_sub_as(url, proxy_port, ua).await;
         if let Ok((body, _)) = &r {
             if !links::subscription_lines(body).is_empty() {
@@ -307,9 +313,9 @@ async fn fetch_sub_as(url: &str, proxy_port: Option<u16>, ua: &str) -> Result<(S
         Some(p) => b.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).map_err(|e| e.to_string())?),
         None => b.no_proxy(),
     };
-    let resp = b.build().map_err(|e| e.to_string())?.get(url).send().await.map_err(|e| format!("دریافت ناموفق: {e}"))?;
+    let resp = b.build().map_err(|e| e.to_string())?.get(url).send().await.map_err(|e| tr!("دریافت ناموفق: {e}", "Download failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("سرور سابسکریپشن خطا داد: {}", resp.status()));
+        return Err(tr!("سرور سابسکریپشن خطا داد: {}", "The subscription server returned an error: {}", resp.status()));
     }
     let info = resp.headers().get("subscription-userinfo").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
     let body = resp.text().await.map_err(|e| e.to_string())?;
@@ -320,7 +326,7 @@ async fn update_sub_inner(app: &AppHandle, sub_id: &str) -> Result<usize, String
     let st = app.state::<App>();
     let url = {
         let s = st.store.lock().unwrap();
-        s.subs.iter().find(|x| x.id == sub_id).map(|x| x.url.clone()).ok_or("سابسکریپشن پیدا نشد")?
+        s.subs.iter().find(|x| x.id == sub_id).map(|x| x.url.clone()).ok_or_else(|| tr!("سابسکریپشن پیدا نشد", "Subscription not found"))?
     };
     let connected = *st.phase.lock().unwrap() == Phase::On;
     let port = st.active_port.lock().unwrap().unwrap_or(st.store.lock().unwrap().settings.mixed_port);
@@ -342,7 +348,7 @@ async fn update_sub_inner(app: &AppHandle, sub_id: &str) -> Result<usize, String
     };
     let parsed: Vec<links::ParsedLink> = links::subscription_lines(&body).iter().filter_map(|l| links::parse_link(l).ok()).collect();
     if parsed.is_empty() {
-        let e = "هیچ کانفیگ قابل‌استفاده‌ای در این سابسکریپشن نبود".to_string();
+        let e = tr!("هیچ کانفیگ قابل‌استفاده‌ای در این سابسکریپشن نبود", "No usable configs in this subscription");
         let mut s = st.store.lock().unwrap();
         if let Some(sub) = s.subs.iter_mut().find(|x| x.id == sub_id) {
             sub.error = Some(e.clone());
@@ -410,19 +416,19 @@ async fn import_text(app: AppHandle, text: String) -> Result<ImportResult, Strin
         if item.starts_with("http://") || item.starts_with("https://") {
             let mut s = st.store.lock().unwrap();
             if s.subs.iter().any(|x| x.url == item) {
-                errors.push("این سابسکریپشن قبلاً اضافه شده".into());
+                errors.push(tr!("این سابسکریپشن قبلاً اضافه شده", "This subscription is already added"));
                 continue;
             }
             let id = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
             let n = s.subs.len() + 1;
-            s.subs.push(Subscription { id: id.clone(), name: format!("سابسکریپشن {n}"), url: item.clone(), ..Default::default() });
+            s.subs.push(Subscription { id: id.clone(), name: tr!("سابسکریپشن {n}", "Subscription {n}"), url: item.clone(), ..Default::default() });
             new_subs.push(id);
         } else if links::is_link(&item) {
             match links::parse_link(&item) {
                 Ok(p) => {
                     let mut s = st.store.lock().unwrap();
                     if s.profiles.iter().any(|x| same_server(&x.outbound, &x.xray, &p.outbound, &p.xray)) {
-                        errors.push(format!("«{}» قبلاً اضافه شده", p.name));
+                        errors.push(tr!("«{}» قبلاً اضافه شده", "“{}” is already added", p.name));
                         continue;
                     }
                     let prof = new_profile(p, None);
@@ -437,7 +443,7 @@ async fn import_text(app: AppHandle, text: String) -> Result<ImportResult, Strin
         }
     }
     if added == 0 && new_subs.is_empty() && errors.is_empty() {
-        errors.push("هیچ لینک یا سابسکریپشنی پیدا نشد".into());
+        errors.push(tr!("هیچ لینک یا سابسکریپشنی پیدا نشد", "No links or subscriptions found"));
     }
     st.save();
     emit_snapshot(&app);
@@ -536,15 +542,14 @@ fn set_profile_country(app: AppHandle, id: String, country: Option<String>) {
 #[tauri::command]
 async fn select_profile(app: AppHandle, id: String) -> Result<(), String> {
     let st = app.state::<App>();
+    // Switching servers needs an explicit disconnect first.
+    let same = st.store.lock().unwrap().selected.as_deref() == Some(id.as_str());
+    if *st.phase.lock().unwrap() != Phase::Off && !same {
+        return Err(tr!("برای تغییر سرور اول «قطع اتصال» را بزن", "Disconnect first to switch servers"));
+    }
     st.store.lock().unwrap().selected = Some(id);
     st.save();
-    let on = *st.phase.lock().unwrap() == Phase::On;
     emit_snapshot(&app);
-    if on {
-        // Switch server while connected: reconnect.
-        do_disconnect(&app);
-        return do_connect(app).await;
-    }
     Ok(())
 }
 
@@ -563,7 +568,10 @@ async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String>
     let st = app.state::<App>();
     let reconnect = {
         let mut s = st.store.lock().unwrap();
-        let changed = serde_json::to_value(&s.settings).ok() != serde_json::to_value(&settings).ok();
+        // Language and theme only change how things look: no reconnect for them.
+        let conn = |x: &Settings| serde_json::to_value(Settings { lang: String::new(), lang_chosen: false, theme: String::new(), ..x.clone() }).ok();
+        let changed = conn(&s.settings) != conn(&settings);
+        i18n::set_lang(&settings.lang);
         s.settings = settings;
         changed && *st.phase.lock().unwrap() == Phase::On
     };
@@ -584,7 +592,7 @@ fn restart_as_admin(app: AppHandle) -> Result<(), String> {
         app.exit(0);
         Ok(())
     } else {
-        Err("اجرای برنامه با دسترسی مدیر لغو شد".into())
+        Err(tr!("اجرای برنامه با دسترسی مدیر لغو شد", "Restarting as administrator was cancelled"))
     }
 }
 
@@ -615,7 +623,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         (s.selected_profile().cloned(), s.settings.clone())
     };
     let Some(profile) = profile else {
-        let e = "اول یک سرور اضافه و انتخاب کن".to_string();
+        let e = tr!("اول یک سرور اضافه و انتخاب کن", "Add and select a server first");
         set_phase(&app, Phase::Off, Some(e.clone()));
         return Err(e);
     };
@@ -628,7 +636,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     if core::port_in_use(settings.mixed_port) {
         // Another app (often another VPN client) holds the port: use a free one for this session.
         let p = core::free_port();
-        st.push_log(format!("پورت {} در اختیار برنامه دیگری است؛ از پورت {p} استفاده شد", settings.mixed_port));
+        st.push_log(tr!("پورت {} در اختیار برنامه دیگری است؛ از پورت {p} استفاده شد", "Port {} is used by another app; using port {p}", settings.mixed_port));
         settings.mixed_port = p;
     }
     *st.active_port.lock().unwrap() = Some(settings.mixed_port);
@@ -653,12 +661,12 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         // Resolved now, while the tunnel is not up yet (see xray::add_hosts).
         let hosts = resolve_names(xray::server_names([xob])).await;
         if !xray::server_names([xob]).is_empty() && hosts.is_empty() {
-            return fail(&app, format!("آدرس سرور «{}» پیدا نشد (DNS).", xray::server_address(xob).unwrap_or("")));
+            return fail(&app, tr!("آدرس سرور «{}» پیدا نشد (DNS).", "Couldn't resolve the server address “{}” (DNS).", xray::server_address(xob).unwrap_or("")));
         }
         xray::add_hosts(&mut xcfg, &hosts);
         std::fs::write(&xpath, serde_json::to_vec_pretty(&xcfg).unwrap()).map_err(|e| e.to_string())?;
         if let Err(e) = xray::check(&st.xray_exe(), &xpath) {
-            return fail(&app, format!("کانفیگ Xray این سرور معتبر نیست: {e}"));
+            return fail(&app, tr!("کانفیگ Xray این سرور معتبر نیست: {e}", "This server's Xray config is invalid: {e}"));
         }
         let logs_app = app.clone();
         let xp = match core::spawn_xray(&st.xray_exe(), &xpath, move |line| {
@@ -682,7 +690,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         }
         xray::socks_outbound(socks)
     } else if profile.outbound.is_null() {
-        return fail(&app, "این سرور فقط با Xray کار می‌کند ولی کانفیگ Xray ندارد".into());
+        return fail(&app, tr!("این سرور فقط با Xray کار می‌کند ولی کانفیگ Xray ندارد", "This server only works with Xray but has no Xray config"));
     } else {
         profile.outbound.clone()
     };
@@ -696,7 +704,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
 
     let exe = st.singbox();
     if let Err(e) = core::check(&exe, &cfg_path, &run) {
-        return fail(&app, format!("کانفیگ این سرور معتبر نیست: {e}"));
+        return fail(&app, tr!("کانفیگ این سرور معتبر نیست: {e}", "This server's config is invalid: {e}"));
     }
 
     let logs_app = app.clone();
@@ -728,7 +736,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     }
     if settings.mode == Mode::Proxy {
         if let Err(e) = winsys::set_system_proxy(settings.mixed_port) {
-            st.push_log(format!("تنظیم پراکسی سیستم ناموفق بود: {e}"));
+            st.push_log(tr!("تنظیم پراکسی سیستم ناموفق بود: {e}", "Setting the system proxy failed: {e}"));
         }
     }
     *st.connected_id.lock().unwrap() = Some(profile.id.clone());
@@ -755,9 +763,9 @@ fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String) {
             let xray_alive = st.xray_core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(true);
             if !alive || !xray_alive {
                 let tail: Vec<String> = st.logs.lock().unwrap().iter().rev().take(2).cloned().collect();
-                let which = if alive { "Xray" } else { "هسته sing-box" };
+                let which = if alive { "Xray".to_string() } else { tr!("هسته sing-box", "The sing-box core") };
                 do_disconnect(&app);
-                set_phase(&app, Phase::Off, Some(format!("{which} به‌طور غیرمنتظره بسته شد. {}", tail.join(" | "))));
+                set_phase(&app, Phase::Off, Some(tr!("{which} به‌طور غیرمنتظره بسته شد. {}", "{which} closed unexpectedly. {}", tail.join(" | "))));
                 return;
             }
             if let Some((up, down)) = core::traffic_totals(port, &secret).await {
@@ -800,7 +808,7 @@ fn spawn_exit_lookup(app: AppHandle, run_id: u64, profile_id: String, port: u16)
                 st.save();
                 *st.exit.lock().unwrap() = Some(info);
             }
-            None => st.push_log("بررسی IP خروجی ممکن نشد؛ شاید سرور به اینترنت دسترسی ندارد".into()),
+            None => st.push_log(tr!("بررسی IP خروجی ممکن نشد؛ شاید سرور به اینترنت دسترسی ندارد", "Couldn't check the exit IP; the server may have no internet access")),
         }
         emit_snapshot(&app);
     });
@@ -958,19 +966,19 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
 
 #[tauri::command]
 async fn connect_best(app: AppHandle) -> Result<(), String> {
+    if *app.state::<App>().phase.lock().unwrap() != Phase::Off {
+        return Err(tr!("برای تغییر سرور اول «قطع اتصال» را بزن", "Disconnect first to switch servers"));
+    }
     test_delays(app.clone(), None).await?;
     let best = {
         let st = app.state::<App>();
         let s = st.store.lock().unwrap();
         s.profiles.iter().filter(|p| p.delay.unwrap_or(-1) > 0).min_by_key(|p| p.delay.unwrap()).map(|p| p.id.clone())
     };
-    let Some(best) = best else { return Err("هیچ سروری جواب نداد".into()) };
+    let Some(best) = best else { return Err(tr!("هیچ سروری جواب نداد", "No server responded")) };
     let st = app.state::<App>();
     st.store.lock().unwrap().selected = Some(best);
     st.save();
-    if *st.phase.lock().unwrap() != Phase::Off {
-        do_disconnect(&app);
-    }
     do_connect(app).await
 }
 
@@ -1047,6 +1055,7 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             let res_dir = app.path().resource_dir()?;
             let store = Store::load(&data_dir);
+            i18n::set_lang(&store.settings.lang);
             winsys::restore_system_proxy();
             let geodb = geo::GeoDb::open(&res_dir.join("resources").join("dbip-country-lite.mmdb"));
             let auto_connect = store.settings.auto_connect;
@@ -1067,17 +1076,17 @@ pub fn run() {
                 logs: Arc::new(Mutex::new(VecDeque::new())),
                 generation: AtomicU64::new(0),
                 geodb,
-                tray_toggle: Mutex::new(None),
+                tray_items: Mutex::new(vec![]),
             });
 
-            let toggle = MenuItem::with_id(app, "toggle", "اتصال", true, None::<&str>)?;
-            let show = MenuItem::with_id(app, "show", "نمایش برنامه", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "خروج", true, None::<&str>)?;
+            let toggle = MenuItem::with_id(app, "toggle", tr!("اتصال", "Connect"), true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", tr!("نمایش برنامه", "Show MaxGuard"), true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", tr!("خروج", "Quit"), true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&toggle, &show, &quit])?;
-            *app.state::<App>().tray_toggle.lock().unwrap() = Some(toggle);
+            *app.state::<App>().tray_items.lock().unwrap() = vec![toggle, show, quit];
             TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("پل")
+                .tooltip("MaxGuard")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, ev| match ev.id().as_ref() {

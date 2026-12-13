@@ -5,6 +5,7 @@ import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as autostartEnabled } from "@tauri-apps/plugin-autostart";
 import jsQR from "jsqr";
 import land from "./land.json";
+import { t, setLang, getLang, countryNameEn, type Key, type Lang } from "./i18n";
 
 // ---------- types ----------
 type Phase = "off" | "connecting" | "on";
@@ -20,6 +21,7 @@ interface Sub {
 interface Settings {
   mode: "proxy" | "tun"; bypass_iran: boolean; tls_fragment: boolean; remote_dns: string;
   mixed_port: number; allow_lan: boolean; auto_connect: boolean; core: "auto" | "xray";
+  lang: Lang; lang_chosen: boolean; theme: "dark" | "light" | "system";
 }
 interface IpInfo { ip: string; country?: string | null; city?: string | null; lat?: number | null; lon?: number | null; }
 interface Country { code: string; lat: number; lon: number; fa: string; }
@@ -52,8 +54,8 @@ function fmtBytes(b: number) {
 }
 function fmtDelay(d?: number | null) {
   if (d == null) return { t: "—", c: "" };
-  if (d === -2) return { t: "نامعتبر", c: "d-bad" };
-  if (d < 0) return { t: "قطع", c: "d-bad" };
+  if (d === -2) return { t: t("delay.invalid"), c: "d-bad" };
+  if (d < 0) return { t: t("delay.down"), c: "d-bad" };
   return { t: `${d}ms`, c: d < 600 ? "d-good" : d < 1300 ? "d-mid" : "d-bad" };
 }
 function country(code?: string | null): Country | undefined {
@@ -61,7 +63,9 @@ function country(code?: string | null): Country | undefined {
   return snap.countries.find((c) => c.code === code.toUpperCase());
 }
 function countryName(code?: string | null) {
-  return country(code)?.fa ?? (code ? code.toUpperCase() : "نامشخص");
+  if (!code) return t("country.unknown");
+  if (getLang() === "en") return countryNameEn(code);
+  return country(code)?.fa ?? code.toUpperCase();
 }
 function project(lat: number, lon: number): [number, number] {
   return [((lon + 180) / land.step) * 10, ((land.top - lat) / land.step) * 10];
@@ -71,12 +75,12 @@ function selectedProfile() {
 }
 let toastTimer = 0;
 function toast(msg: string, isErr = false) {
-  const t = $("toast");
-  t.textContent = msg;
-  t.classList.toggle("err", isErr);
-  t.classList.remove("hidden");
+  const box = $("toast");
+  box.textContent = msg;
+  box.classList.toggle("err", isErr);
+  box.classList.remove("hidden");
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => t.classList.add("hidden"), isErr ? 7000 : 3500);
+  toastTimer = window.setTimeout(() => box.classList.add("hidden"), isErr ? 7000 : 3500);
 }
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T | undefined> {
   try {
@@ -85,6 +89,12 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T |
     handleError(String(e));
     return undefined;
   }
+}
+/** Picks a server; while connected only the current one may be picked. */
+function pickServer(id: string | undefined) {
+  if (!id || !snap) return;
+  if (snap.phase !== "off" && id !== snap.selected) return toast(t("switch.locked"), true);
+  call("select_profile", { id });
 }
 function handleError(e: string) {
   if (e === "need_admin") showAdminModal();
@@ -95,16 +105,17 @@ function handleError(e: string) {
 function closeModal() {
   $("modal").classList.add("hidden");
   $("modal").innerHTML = "";
+  $("modal").onkeydown = null;
 }
 function showAdminModal() {
   const m = $("modal");
   m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="mt">
-    <h3 id="mt">حالت TUN دسترسی مدیر لازم دارد</h3>
-    <p>برای اینکه همه برنامه‌های ویندوز از VPN رد شوند، برنامه باید با دسترسی Administrator اجرا شود. یا می‌توانی حالت «پراکسی سیستم» را انتخاب کنی که این دسترسی را لازم ندارد.</p>
+    <h3 id="mt">${t("admin.title")}</h3>
+    <p>${t("admin.text")}</p>
     <div class="actions">
-      <button class="primary" id="mAdmin">اجرای مجدد با دسترسی مدیر</button>
-      <button id="mProxy">استفاده از پراکسی سیستم</button>
-      <button id="mClose">بستن</button>
+      <button class="primary" id="mAdmin">${t("admin.restart")}</button>
+      <button id="mProxy">${t("admin.useProxy")}</button>
+      <button id="mClose">${t("btn.close")}</button>
     </div></div>`;
   m.classList.remove("hidden");
   $("mAdmin").onclick = () => call("restart_as_admin");
@@ -122,7 +133,7 @@ function promptModal(title: string, value: string): Promise<string | null> {
     m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="mt">
       <h3 id="mt">${esc(title)}</h3>
       <input type="text" id="mInput" value="${esc(value)}" />
-      <div class="actions"><button class="primary" id="mOk">ذخیره</button><button id="mCancel">انصراف</button></div></div>`;
+      <div class="actions"><button class="primary" id="mOk">${t("btn.save")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
     m.classList.remove("hidden");
     const input = $<HTMLInputElement>("mInput");
     input.focus();
@@ -138,7 +149,7 @@ function confirmModal(title: string, text: string, okLabel: string): Promise<boo
     const m = $("modal");
     m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="mt">
       <h3 id="mt">${esc(title)}</h3><p>${esc(text)}</p>
-      <div class="actions"><button class="primary" id="mOk">${esc(okLabel)}</button><button id="mCancel">انصراف</button></div></div>`;
+      <div class="actions"><button class="primary" id="mOk">${esc(okLabel)}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
     m.classList.remove("hidden");
     $("mOk").onclick = () => { closeModal(); resolve(true); };
     $("mCancel").onclick = () => { closeModal(); resolve(false); };
@@ -198,15 +209,15 @@ function renderMap() {
     const isSel = selCountry?.code === code;
     const allDead = list.every((p) => p.delay != null && p.delay < 0);
     const r = isSel ? 11 : list.length > 1 ? 10 : 7.5;
-    html += `<g class="pin ${isSel ? "sel" : ""} ${allDead ? "dead" : ""}" data-cc="${code}" tabindex="0" role="button" aria-label="${esc(c.fa)}، ${list.length} سرور">`;
+    html += `<g class="pin ${isSel ? "sel" : ""} ${allDead ? "dead" : ""}" data-cc="${code}" tabindex="0" role="button" aria-label="${esc(countryName(code))}, ${t("map.servers", { n: list.length })}">`;
     if (isSel && phase === "on") html += `<circle class="ring" cx="${x}" cy="${y}" r="6"></circle>`;
     html += `<circle class="dot" cx="${x}" cy="${y}" r="${r}"></circle>`;
     if (list.length > 1) html += `<text class="count" x="${x}" y="${y}">${list.length}</text>`;
-    html += `<title>${esc(c.fa)} · ${list.length} سرور</title></g>`;
-    if (isSel) html += `<text class="label" x="${x}" y="${y - 18}" text-anchor="middle">${esc(c.fa)}</text>`;
+    html += `<title>${esc(countryName(code))} · ${t("map.servers", { n: list.length })}</title></g>`;
+    if (isSel) html += `<text class="label" x="${x}" y="${y - 18}" text-anchor="middle">${esc(countryName(code))}</text>`;
   }
   html += `<circle class="homepin" cx="${home[0]}" cy="${home[1]}" r="7"></circle>`;
-  html += `<text class="homelabel" x="${home[0]}" y="${home[1] + 24}" text-anchor="middle">شما</text>`;
+  html += `<text class="homelabel" x="${home[0]}" y="${home[1] + 24}" text-anchor="middle">${t("map.you")}</text>`;
   layer.innerHTML = html;
   layer.querySelectorAll<SVGGElement>(".pin").forEach((pin) => {
     const pick = () => {
@@ -216,7 +227,7 @@ function renderMap() {
       const list = snap!.profiles.filter((p) => p.country?.toUpperCase() === cc);
       if (filterCountry && list.length && !list.some((p) => p.id === snap!.selected)) {
         const best = [...list].sort((a, b) => score(a) - score(b))[0];
-        call("select_profile", { id: best.id });
+        if (snap!.phase === "off") call("select_profile", { id: best.id });
       }
       renderChips();
     };
@@ -237,24 +248,24 @@ function renderHome() {
   if (phase === "on") {
     title.classList.add("on");
     const cc = snap.exit?.country ?? sel?.country;
-    title.textContent = `متصل${cc ? " به " + countryName(cc) : ""}`;
-    sub.textContent = `${sel?.name ?? ""} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? "حالت TUN" : "پراکسی سیستم"}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`;
+    title.textContent = cc ? t("status.connectedTo", { c: countryName(cc) }) : t("status.connected");
+    sub.textContent = `${sel?.name ?? ""} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? t("mode.tun") : t("mode.proxy")}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`;
   } else if (phase === "connecting") {
     title.classList.add("wait");
-    title.textContent = "در حال اتصال…";
-    sub.textContent = sel ? `برقراری ارتباط با ${sel.name}` : "";
+    title.textContent = t("status.connecting");
+    sub.textContent = sel ? t("status.reaching", { n: sel.name }) : "";
   } else if (snap.error && snap.error !== "need_admin") {
     title.classList.add("err");
-    title.textContent = "اتصال برقرار نشد";
+    title.textContent = t("status.failed");
     sub.textContent = snap.error;
     sub.title = snap.error;
   } else {
-    title.textContent = "محافظت نشده";
-    sub.textContent = snap.profiles.length ? (sel ? `سرور انتخابی: ${sel.name}` : "یک سرور انتخاب کن") : "از بخش «سرورها» کانفیگ یا لینک سابسکریپشن اضافه کن";
+    title.textContent = t("status.off");
+    sub.textContent = snap.profiles.length ? (sel ? t("status.selected", { n: sel.name }) : t("status.pick")) : t("status.addFirst");
   }
   const btn = $<HTMLButtonElement>("connectBtn");
   btn.className = "connect" + (phase === "on" ? " on" : phase === "connecting" ? " wait" : "");
-  btn.textContent = phase === "on" ? "قطع اتصال" : phase === "connecting" ? "لغو" : "اتصال";
+  btn.textContent = phase === "on" ? t("btn.disconnect") : phase === "connecting" ? t("btn.cancel") : t("btn.connect");
   $("stPing").textContent = sel?.delay && sel.delay > 0 ? `${sel.delay}ms` : "—";
   if (phase !== "on") {
     $("stDown").textContent = "—";
@@ -263,8 +274,8 @@ function renderHome() {
   }
   const ip = phase === "on" ? snap.exit : snap.home;
   $("ipbox").innerHTML = ip
-    ? `IP ${phase === "on" ? "خروجی" : "شما"}: <b>${esc(ip.ip)}</b>${ip.country ? " · " + esc(countryName(ip.country)) : ""}`
-    : phase === "on" ? "در حال بررسی IP خروجی…" : "";
+    ? `${phase === "on" ? t("ip.exit") : t("ip.yours")}: <b>${esc(ip.ip)}</b>${ip.country ? " · " + esc(countryName(ip.country)) : ""}`
+    : phase === "on" ? t("ip.checking") : "";
   renderChips();
   renderMap();
 }
@@ -276,7 +287,7 @@ function renderChips() {
   if (filterCountry) list = list.filter((p) => p.country?.toUpperCase() === filterCountry);
   list = [...list].sort((a, b) => score(a) - score(b));
   let html = "";
-  if (snap.profiles.length > 1) html += `<button class="chip filter" id="chipBest">${testing ? "در حال تست…" : "اتصال به سریع‌ترین"}</button>`;
+  if (snap.profiles.length > 1) html += `<button class="chip filter" id="chipBest">${testing ? t("chips.testing") : t("chips.best")}</button>`;
   if (filterCountry) html += `<button class="chip filter" id="chipAll">${esc(countryName(filterCountry))} ✕</button>`;
   for (const p of list.slice(0, 40)) {
     const d = fmtDelay(p.delay);
@@ -284,9 +295,9 @@ function renderChips() {
       <span class="cc">${esc(p.country ?? "?")}</span><span class="nm">${esc(p.name)}</span><span class="d ${d.c}">${d.t}</span></button>`;
   }
   wrap.innerHTML = html;
-  wrap.querySelectorAll<HTMLButtonElement>(".chip[data-id]").forEach((b) => (b.onclick = () => call("select_profile", { id: b.dataset.id })));
+  wrap.querySelectorAll<HTMLButtonElement>(".chip[data-id]").forEach((b) => (b.onclick = () => pickServer(b.dataset.id)));
   const best = document.getElementById("chipBest");
-  if (best) best.onclick = async () => { if (testing) return; testing = true; renderChips(); await call("connect_best"); testing = false; renderChips(); };
+  if (best) best.onclick = async () => { if (testing) return; if (snap!.phase !== "off") return toast(t("switch.locked"), true); testing = true; renderChips(); await call("connect_best"); testing = false; renderChips(); };
   const all = document.getElementById("chipAll");
   if (all) all.onclick = () => { filterCountry = null; renderChips(); };
 }
@@ -311,7 +322,7 @@ function renderServers() {
   if (!snap) return;
   const box = $("serverList");
   if (!snap.profiles.length && !snap.subs.length) {
-    box.innerHTML = `<div class="empty"><b>هنوز سروری اضافه نکرده‌ای</b>لینک کانفیگ (vless، vmess، trojan، ss، hy2، tuic) یا لینک سابسکریپشن را با دکمه «افزودن» یا «از کلیپ‌بورد» وارد کن.</div>`;
+    box.innerHTML = `<div class="empty"><b>${t("empty.title")}</b>${t("empty.text")}</div>`;
     return;
   }
   const row = (p: Profile) => {
@@ -320,10 +331,10 @@ function renderServers() {
       <span class="cc" title="${esc(countryName(p.country))}">${esc(p.country ?? "?")}</span>
       <div class="nm"><div>${esc(p.name)}</div><div class="proto">${esc(p.protocol)}${p.outbound === null ? " · Xray" : ""} · ${esc(p.server)}:${p.port}</div></div>
       <span class="delay ${d.c}">${d.t}</span>
-      <button class="iconbtn" data-act="test" data-id="${esc(p.id)}">تست</button>
-      <button class="iconbtn" data-act="country" data-id="${esc(p.id)}">کشور</button>
-      <button class="iconbtn" data-act="rename" data-id="${esc(p.id)}">تغییر نام</button>
-      <button class="iconbtn danger" data-act="del" data-id="${esc(p.id)}">حذف</button></div>`;
+      <button class="iconbtn" data-act="test" data-id="${esc(p.id)}">${t("row.test")}</button>
+      <button class="iconbtn" data-act="country" data-id="${esc(p.id)}">${t("row.country")}</button>
+      <button class="iconbtn" data-act="rename" data-id="${esc(p.id)}">${t("row.rename")}</button>
+      <button class="iconbtn danger" data-act="del" data-id="${esc(p.id)}">${t("btn.delete")}</button></div>`;
   };
   let html = "";
   for (const s of snap.subs) {
@@ -333,35 +344,35 @@ function renderServers() {
     const days = s.expire ? Math.ceil((s.expire * 1000 - Date.now()) / 86400000) : null;
     html += `<div class="group"><div class="group-head">
       <div><div class="title">${esc(s.name)}</div>
-      <div class="meta">${items.length} سرور${s.updated_at ? " · به‌روزرسانی " + new Date(s.updated_at * 1000).toLocaleString("fa-IR") : ""}</div>
+      <div class="meta">${t("sub.count", { n: items.length })}${s.updated_at ? t("sub.updated", { d: new Date(s.updated_at * 1000).toLocaleString(getLang() === "en" ? "en-GB" : "fa-IR") }) : ""}</div>
       ${s.error ? `<div class="err">${esc(s.error)}</div>` : ""}</div>
       <span class="grow"></span>
-      ${s.total ? `<div><div class="meta">${fmtBytes(used)} از ${fmtBytes(s.total)}</div><div class="usage"><i style="width:${pct}%"></i></div></div>` : ""}
-      ${days != null ? `<div class="meta">${days > 0 ? days + " روز مانده" : "منقضی شده"}</div>` : ""}
-      <button class="iconbtn" data-sact="update" data-id="${esc(s.id)}">به‌روزرسانی</button>
-      <button class="iconbtn" data-sact="rename" data-id="${esc(s.id)}">تغییر نام</button>
-      <button class="iconbtn danger" data-sact="del" data-id="${esc(s.id)}">حذف</button></div>
+      ${s.total ? `<div><div class="meta">${t("sub.usage", { u: fmtBytes(used), t: fmtBytes(s.total) })}</div><div class="usage"><i style="width:${pct}%"></i></div></div>` : ""}
+      ${days != null ? `<div class="meta">${days > 0 ? t("sub.daysLeft", { n: days }) : t("sub.expired")}</div>` : ""}
+      <button class="iconbtn" data-sact="update" data-id="${esc(s.id)}">${t("sub.update")}</button>
+      <button class="iconbtn" data-sact="rename" data-id="${esc(s.id)}">${t("row.rename")}</button>
+      <button class="iconbtn danger" data-sact="del" data-id="${esc(s.id)}">${t("btn.delete")}</button></div>
       ${items.map(row).join("")}</div>`;
   }
   const singles = snap.profiles.filter((p) => !p.sub_id);
-  if (singles.length) html += `<div class="group"><div class="group-head"><div class="title">کانفیگ‌های تکی</div></div>${singles.map(row).join("")}</div>`;
+  if (singles.length) html += `<div class="group"><div class="group-head"><div class="title">${t("singles")}</div></div>${singles.map(row).join("")}</div>`;
   box.innerHTML = html;
 }
 
 $("serverList").addEventListener("click", async (e) => {
-  const t = e.target as HTMLElement;
-  const btn = t.closest<HTMLButtonElement>("button");
+  const tgt = e.target as HTMLElement;
+  const btn = tgt.closest<HTMLButtonElement>("button");
   if (btn?.dataset.act) {
     const id = btn.dataset.id!;
     const p = snap?.profiles.find((x) => x.id === id);
-    if (btn.dataset.act === "del" && p && (await confirmModal("حذف سرور", `«${p.name}» حذف شود؟`, "حذف"))) call("delete_profile", { id });
+    if (btn.dataset.act === "del" && p && (await confirmModal(t("del.server.title"), t("del.server.text", { n: p.name }), t("btn.delete")))) call("delete_profile", { id });
     if (btn.dataset.act === "rename" && p) {
-      const n = await promptModal("نام جدید", p.name);
+      const n = await promptModal(t("rename.title"), p.name);
       if (n) call("rename_profile", { id, name: n });
     }
     if (btn.dataset.act === "test") { btn.textContent = "…"; await call("test_delays", { ids: [id] }); }
     if (btn.dataset.act === "country" && p) {
-      const v = await promptModal("کد دو حرفی کشور (مثلاً DE، NL، US) — خالی برای تشخیص خودکار", p.country ?? "");
+      const v = await promptModal(t("country.prompt"), p.country ?? "");
       call("set_profile_country", { id, country: v ? v.toUpperCase().slice(0, 2) : null });
     }
     return;
@@ -372,26 +383,26 @@ $("serverList").addEventListener("click", async (e) => {
     if (btn.dataset.sact === "update") {
       btn.textContent = "…";
       const n = await call<number>("update_subscription", { id });
-      if (n != null) toast(`${n} سرور دریافت شد`);
+      if (n != null) toast(t("sub.got", { n }));
     }
     if (btn.dataset.sact === "rename" && s) {
-      const n = await promptModal("نام سابسکریپشن", s.name);
+      const n = await promptModal(t("rename.sub"), s.name);
       if (n) call("rename_subscription", { id, name: n });
     }
-    if (btn.dataset.sact === "del" && s && (await confirmModal("حذف سابسکریپشن", `«${s.name}» و همه سرورهایش حذف شود؟`, "حذف"))) call("delete_subscription", { id });
+    if (btn.dataset.sact === "del" && s && (await confirmModal(t("del.sub.title"), t("del.sub.text", { n: s.name }), t("btn.delete")))) call("delete_subscription", { id });
     return;
   }
-  const rowEl = t.closest<HTMLElement>(".row");
-  if (rowEl?.dataset.id) call("select_profile", { id: rowEl.dataset.id });
+  const rowEl = tgt.closest<HTMLElement>(".row");
+  if (rowEl?.dataset.id) pickServer(rowEl.dataset.id);
 });
 
 async function importText(text: string) {
-  if (!text.trim()) return toast("متنی برای افزودن پیدا نشد", true);
-  toast("در حال افزودن…");
+  if (!text.trim()) return toast(t("import.empty"), true);
+  toast(t("import.adding"));
   const r = await call<{ added: number; subs: number; errors: string[] }>("import_text", { text });
   if (!r) return;
-  if (r.added || r.subs) toast(`${r.added} سرور اضافه شد${r.errors.length ? ` · ${r.errors.length} مورد خطا: ${r.errors[0]}` : ""}`, false);
-  else toast(r.errors[0] ?? "چیزی اضافه نشد", true);
+  if (r.added || r.subs) toast(t("import.added", { n: r.added }) + (r.errors.length ? t("import.errors", { n: r.errors.length, e: r.errors[0] }) : ""), false);
+  else toast(r.errors[0] ?? t("import.nothing"), true);
 }
 $("btnAdd").onclick = () => { $("addBox").classList.remove("hidden"); $("addText").focus(); };
 $("btnAddCancel").onclick = () => $("addBox").classList.add("hidden");
@@ -401,11 +412,67 @@ $("btnAddGo").onclick = async () => {
   ta.value = "";
   $("addBox").classList.add("hidden");
 };
+// ---------- SSH account form ----------
+function sshModal() {
+  const m = $("modal");
+  const field = (id: string, label: string, type = "text", extra = "") =>
+    `<label class="fld"><span>${label}</span><input type="${type}" id="${id}" ${extra} /></label>`;
+  m.innerHTML = `<div class="box wide" role="dialog" aria-modal="true" aria-labelledby="mt">
+    <h3 id="mt">${t("ssh.title")}</h3>
+    <div class="fld-row">${field("sHost", t("ssh.host"), "text", 'dir="ltr" autocomplete="off" spellcheck="false"')}${field("sPort", t("ssh.port"), "number", 'value="22" min="1" max="65535"')}</div>
+    ${field("sUser", t("ssh.user"), "text", 'dir="ltr" autocomplete="off" spellcheck="false"')}
+    ${field("sPass", t("ssh.pass"), "password", 'dir="ltr" autocomplete="off"')}
+    <label class="chk"><input type="checkbox" id="sUseKey" /> ${t("ssh.useKey")}</label>
+    <div id="sKeyBox" class="hidden fld-col">
+      <label class="fld"><span>${t("ssh.key")}</span><textarea id="sKey" rows="4" dir="ltr" spellcheck="false"></textarea></label>
+      <label class="filebtn small">${t("ssh.keyFile")}<input type="file" id="sKeyFile" hidden /></label>
+      ${field("sKeyPass", t("ssh.keyPass"), "password", 'dir="ltr" autocomplete="off"')}
+    </div>
+    ${field("sName", t("ssh.name"))}
+    <p class="small">${t("ssh.udpNote")}</p>
+    <div class="actions"><button class="primary" id="mOk">${t("add.go")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
+  m.classList.remove("hidden");
+  const val = (id: string) => $<HTMLInputElement>(id).value.trim();
+  $<HTMLInputElement>("sUseKey").onchange = (e) => $("sKeyBox").classList.toggle("hidden", !(e.target as HTMLInputElement).checked);
+  $<HTMLInputElement>("sKeyFile").onchange = async (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    if (f) $<HTMLTextAreaElement>("sKey").value = (await f.text()).trim();
+  };
+  $("mCancel").onclick = closeModal;
+  m.onkeydown = (e) => { if (e.key === "Escape") closeModal(); };
+  $("mOk").onclick = async () => {
+    let host = val("sHost");
+    const user = val("sUser");
+    const pass = $<HTMLInputElement>("sPass").value;
+    const useKey = $<HTMLInputElement>("sUseKey").checked;
+    const key = useKey ? $<HTMLTextAreaElement>("sKey").value.trim() : "";
+    // Accept "host:port" typed into the address field too.
+    let port = val("sPort") || "22";
+    const hp = /^([^:\[\]]+):(\d+)$/.exec(host);
+    if (hp) { host = hp[1]; port = hp[2]; }
+    if (!host || !user || (!pass && !key)) return toast(t("ssh.need"), true);
+    const enc = encodeURIComponent;
+    const hostPart = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const q: string[] = [];
+    if (key) {
+      q.push("pk=" + enc(key));
+      const kp = $<HTMLInputElement>("sKeyPass").value;
+      if (kp) q.push("pkp=" + enc(kp));
+    }
+    const name = val("sName");
+    const link = `ssh://${enc(user)}${pass ? ":" + enc(pass) : ""}@${hostPart}:${port}${q.length ? "?" + q.join("&") : ""}${name ? "#" + enc(name) : ""}`;
+    closeModal();
+    await importText(link);
+  };
+  $("sHost").focus();
+}
+$("btnSsh").onclick = sshModal;
+
 $("btnPaste").onclick = async () => {
   try {
     await importText((await readText()) ?? "");
   } catch {
-    toast("کلیپ‌بورد خالی است یا متن ندارد", true);
+    toast(t("clip.empty"), true);
   }
 };
 $<HTMLInputElement>("qrFile").onchange = async (e) => {
@@ -419,22 +486,22 @@ $<HTMLInputElement>("qrFile").onchange = async (e) => {
   ctx.drawImage(bmp, 0, 0);
   const data = ctx.getImageData(0, 0, c.width, c.height);
   const code = jsQR(data.data, data.width, data.height);
-  if (!code) return toast("QR کدی در این تصویر پیدا نشد", true);
+  if (!code) return toast(t("qr.none"), true);
   await importText(code.data);
 };
 $("btnTestAll").onclick = async () => {
   if (testing) return;
   testing = true;
-  $("btnTestAll").textContent = "در حال تست…";
+  $("btnTestAll").textContent = t("chips.testing");
   await call("test_delays", { ids: null });
   testing = false;
-  $("btnTestAll").textContent = "تست پینگ همه";
+  $("btnTestAll").textContent = t("srv.testAll");
 };
 $("btnUpdateSubs").onclick = async () => {
-  if (!snap?.subs.length) return toast("سابسکریپشنی اضافه نشده", true);
-  toast("در حال به‌روزرسانی…");
+  if (!snap?.subs.length) return toast(t("subs.none"), true);
+  toast(t("subs.updating"));
   const n = await call<number>("update_subscription", { id: null });
-  if (n != null) toast(`${n} سرور دریافت شد`);
+  if (n != null) toast(t("sub.got", { n }));
 };
 
 // ---------- settings ----------
@@ -444,33 +511,38 @@ async function renderSettings() {
   const s = snap.settings;
   try { autostartOn = await autostartEnabled(); } catch { /* ignore */ }
   const sw = (id: string, on: boolean) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? "checked" : ""} /><span></span></label>`;
+  const opt = (title: Key, hint: Key, control: string) =>
+    `<div class="opt"><div class="txt"><div>${t(title)}</div><div>${t(hint)}</div></div>${control}</div>`;
+  const seg = (attr: string, cur: string, items: [string, string][]) =>
+    `<div class="seg">${items.map(([v, label]) => `<button data-${attr}="${v}" class="${cur === v ? "on" : ""}">${label}</button>`).join("")}</div>`;
   $("settingsBox").innerHTML = `
-  <div class="card"><h3>حالت اتصال</h3>
-    <div class="opt"><div class="txt"><div>نوع اتصال</div><div>پراکسی سیستم برای مرورگر و بیشتر برنامه‌ها کافی است. TUN همه ترافیک ویندوز (حتی بازی‌ها) را رد می‌کند.</div></div>
-      <div class="seg"><button data-mode="proxy" class="${s.mode === "proxy" ? "on" : ""}">پراکسی سیستم</button><button data-mode="tun" class="${s.mode === "tun" ? "on" : ""}">TUN</button></div></div>
-    <div class="opt"><div class="txt"><div>هسته</div><div>خودکار: sing-box، و Xray فقط برای کانفیگ‌هایی که sing-box نمی‌شناسد (XHTTP، mKCP). Xray: همه کانفیگ‌های VLESS، VMess، Trojan و Shadowsocks با Xray.</div></div>
-      <div class="seg"><button data-core="auto" class="${s.core !== "xray" ? "on" : ""}">خودکار</button><button data-core="xray" class="${s.core === "xray" ? "on" : ""}">Xray</button></div></div>
-    ${s.mode === "tun" && !snap.elevated ? `<div class="note">حالت TUN دسترسی مدیر لازم دارد. <button id="btnElevate">اجرای مجدد با دسترسی مدیر</button></div>` : ""}
+  <div class="card"><h3>${t("set.connection")}</h3>
+    ${opt("set.mode", "set.modeHint", seg("mode", s.mode, [["proxy", t("mode.proxy")], ["tun", "TUN"]]))}
+    ${opt("set.core", "set.coreHint", seg("core", s.core === "xray" ? "xray" : "auto", [["auto", t("set.auto")], ["xray", "Xray"]]))}
+    ${s.mode === "tun" && !snap.elevated ? `<div class="note">${t("set.tunNote")} <button id="btnElevate">${t("admin.restart")}</button></div>` : ""}
   </div>
-  <div class="card"><h3>مسیریابی و ضدفیلتر</h3>
-    <div class="opt"><div class="txt"><div>سایت‌های ایرانی مستقیم</div><div>سایت‌ها و IPهای ایران بدون VPN باز می‌شوند (سریع‌تر، و بانک‌ها مشکل نمی‌دهند).</div></div>${sw("optBypass", s.bypass_iran)}</div>
-    <div class="opt"><div class="txt"><div>تکه‌تکه کردن TLS (Fragment)</div><div>اگر وصل نمی‌شوی امتحان کن؛ ممکن است کمی سرعت را کم کند.</div></div>${sw("optFrag", s.tls_fragment)}</div>
-    <div class="opt"><div class="txt"><div>DNS امن</div><div>DNS از داخل تونل پرسیده می‌شود.</div></div>
-      <select id="optDns"><option value="cloudflare">Cloudflare 1.1.1.1</option><option value="google">Google 8.8.8.8</option><option value="quad9">Quad9 9.9.9.9</option></select></div>
+  <div class="card"><h3>${t("set.routing")}</h3>
+    ${opt("set.bypass", "set.bypassHint", sw("optBypass", s.bypass_iran))}
+    ${opt("set.frag", "set.fragHint", sw("optFrag", s.tls_fragment))}
+    ${opt("set.dns", "set.dnsHint", `<select id="optDns"><option value="cloudflare">Cloudflare 1.1.1.1</option><option value="google">Google 8.8.8.8</option><option value="quad9">Quad9 9.9.9.9</option></select>`)}
   </div>
-  <div class="card"><h3>برنامه</h3>
-    <div class="opt"><div class="txt"><div>اجرا با روشن شدن ویندوز</div><div>برنامه کنار ساعت ویندوز باز می‌شود.</div></div>${sw("optAutostart", autostartOn)}</div>
-    <div class="opt"><div class="txt"><div>اتصال خودکار هنگام باز شدن</div><div>به آخرین سرور انتخابی وصل می‌شود.</div></div>${sw("optAuto", s.auto_connect)}</div>
-    <div class="opt"><div class="txt"><div>پورت پراکسی محلی</div><div>HTTP و SOCKS روی 127.0.0.1</div></div><input type="number" id="optPort" min="1024" max="65535" value="${s.mixed_port}" /></div>
-    <div class="opt"><div class="txt"><div>اشتراک‌گذاری در شبکه محلی</div><div>دستگاه‌های دیگر همین شبکه بتوانند از این پراکسی استفاده کنند.</div></div>${sw("optLan", s.allow_lan)}</div>
+  <div class="card"><h3>${t("set.app")}</h3>
+    ${opt("set.lang", "set.langHint", seg("lang", s.lang === "en" ? "en" : "fa", [["fa", "فارسی"], ["en", "English"]]))}
+    ${opt("set.theme", "set.themeHint", seg("theme", s.theme ?? "dark", [["dark", t("theme.dark")], ["light", t("theme.light")], ["system", t("theme.system")]]))}
+    ${opt("set.autostart", "set.autostartHint", sw("optAutostart", autostartOn))}
+    ${opt("set.autoConnect", "set.autoConnectHint", sw("optAuto", s.auto_connect))}
+    ${opt("set.port", "set.portHint", `<input type="number" id="optPort" min="1024" max="65535" value="${s.mixed_port}" />`)}
+    ${opt("set.lan", "set.lanHint", sw("optLan", s.allow_lan))}
   </div>
-  <div class="card"><h3>درباره</h3>
-    <div class="muted">پل ۱٫۰ · هسته sing-box 1.14.9 (GPL-3.0) · پایگاه داده کشورها DB-IP Lite (CC BY 4.0، db-ip.com) · قوانین ایران از Chocolate4U/Iran-sing-box-rules (GPL-3.0) · نقشه از Natural Earth</div>
+  <div class="card"><h3>${t("set.about")}</h3>
+    <div class="muted">${t("set.aboutText")}</div>
   </div>`;
   ($("optDns") as HTMLSelectElement).value = s.remote_dns;
   const save = (patch: Partial<Settings>) => call("save_settings", { settings: { ...snap!.settings, ...patch } });
   document.querySelectorAll<HTMLButtonElement>(".seg button[data-mode]").forEach((b) => (b.onclick = () => save({ mode: b.dataset.mode as Settings["mode"] })));
   document.querySelectorAll<HTMLButtonElement>(".seg button[data-core]").forEach((b) => (b.onclick = () => save({ core: b.dataset.core as Settings["core"] })));
+  document.querySelectorAll<HTMLButtonElement>(".seg button[data-lang]").forEach((b) => (b.onclick = () => save({ lang: b.dataset.lang as Lang, lang_chosen: true })));
+  document.querySelectorAll<HTMLButtonElement>(".seg button[data-theme]").forEach((b) => (b.onclick = () => save({ theme: b.dataset.theme as Settings["theme"] })));
   const el = document.getElementById("btnElevate");
   if (el) el.onclick = () => call("restart_as_admin");
   ($("optBypass") as HTMLInputElement).onchange = (e) => save({ bypass_iran: (e.target as HTMLInputElement).checked });
@@ -481,7 +553,7 @@ async function renderSettings() {
   ($("optPort") as HTMLInputElement).onchange = (e) => {
     const v = Number((e.target as HTMLInputElement).value);
     if (v >= 1024 && v <= 65535) save({ mixed_port: Math.round(v) });
-    else toast("پورت باید بین 1024 و 65535 باشد", true);
+    else toast(t("set.portRange"), true);
   };
   ($("optAutostart") as HTMLInputElement).onchange = async (e) => {
     try {
@@ -495,20 +567,69 @@ async function renderSettings() {
 function renderLogs() {
   const el = $("logs");
   const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 30;
-  el.textContent = logLines.join("\n") || "هنوز پیامی نیست.";
+  el.textContent = logLines.join("\n") || t("logs.none");
   if (atBottom) el.scrollTop = el.scrollHeight;
 }
 $("btnCopyLogs").onclick = async () => {
   await navigator.clipboard.writeText(logLines.join("\n")).catch(() => {});
-  toast("کپی شد");
+  toast(t("copied"));
 };
 $("btnClearLogs").onclick = () => { logLines = []; renderLogs(); };
 
 // ---------- wiring ----------
 let lastSettingsJson = "";
+// ---------- language and theme ----------
+/** Asked once, on first launch. English is the default and listed first. */
+let langAsked = false;
+function askLanguage() {
+  langAsked = true;
+  const m = $("modal");
+  m.innerHTML = `<div class="box langpick" role="dialog" aria-modal="true" aria-labelledby="mt">
+    <img src="/maxguard.svg" width="56" height="56" alt="" />
+    <h3 id="mt">Choose your language<span lang="fa" dir="rtl">زبان برنامه را انتخاب کن</span></h3>
+    <div class="langbtns">
+      <button class="primary" data-pick="en" lang="en">English</button>
+      <button data-pick="fa" lang="fa">فارسی</button>
+    </div>
+    <p>You can change it later in Settings.<span lang="fa" dir="rtl">بعداً از «تنظیمات» هم می‌توانی عوضش کنی.</span></p></div>`;
+  m.classList.remove("hidden");
+  const pick = (lang: Lang) => {
+    closeModal();
+    call("save_settings", { settings: { ...snap!.settings, lang, lang_chosen: true } });
+  };
+  m.querySelectorAll<HTMLButtonElement>("[data-pick]").forEach((b) => (b.onclick = () => pick(b.dataset.pick as Lang)));
+  m.onkeydown = (e) => { if (e.key === "Escape") pick("en"); };
+  m.querySelector<HTMLButtonElement>("[data-pick=en]")!.focus();
+}
+
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+let lookKey = "";
+function applyLook(st: Settings) {
+  const lang: Lang = st.lang === "en" ? "en" : "fa";
+  const theme = st.theme === "system" ? (darkQuery.matches ? "dark" : "light") : st.theme === "light" ? "light" : "dark";
+  const key = lang + theme;
+  if (key === lookKey) return;
+  const langChanged = !lookKey.startsWith(lang);
+  lookKey = key;
+  setLang(lang);
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "en" ? "ltr" : "rtl";
+  document.documentElement.dataset.theme = theme;
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((el) => (el.textContent = t(el.dataset.i18n as Key)));
+  document.querySelectorAll<HTMLElement>("[data-i18n-aria]").forEach((el) => el.setAttribute("aria-label", t(el.dataset.i18nAria as Key)));
+  document.querySelectorAll<HTMLTextAreaElement>("[data-i18n-ph]").forEach((el) => (el.placeholder = t(el.dataset.i18nPh as Key)));
+  if (langChanged) renderLogs();
+}
+darkQuery.addEventListener("change", () => {
+  if (snap?.settings.theme === "system") { lookKey = ""; applyLook(snap.settings); }
+});
+
 function apply(s: Snapshot) {
   const prevPhase = snap?.phase;
   snap = s;
+  applyLook(s.settings);
+  if (!s.settings.lang_chosen && !langAsked) askLanguage();
+  document.body.classList.toggle("locked", s.phase !== "off");
   renderHome();
   renderServers();
   const sj = JSON.stringify([s.settings, s.elevated]);

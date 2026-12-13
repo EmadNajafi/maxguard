@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 // Browser-only preview with fake data (never used inside the real app).
 import { mockIPC } from "@tauri-apps/api/mocks";
 
@@ -11,7 +12,7 @@ const snap: any = {
   connected_at: Math.floor(Date.now() / 1000) - 83, elevated: false,
   home: { ip: "5.120.44.17", country: "IR", lat: 35.7, lon: 51.4 },
   exit: { ip: "185.107.56.23", country: "NL" },
-  settings: { mode: "proxy", bypass_iran: true, tls_fragment: false, remote_dns: "cloudflare", mixed_port: 10820, allow_lan: false, auto_connect: false, core: "auto" },
+  settings: { mode: "proxy", bypass_iran: true, tls_fragment: false, remote_dns: "cloudflare", mixed_port: 10820, allow_lan: false, auto_connect: false, core: "auto", lang: "en", lang_chosen: false, theme: "dark" },
   subs: [{ id: "s1", name: "سرویس من", url: "https://x", updated_at: Math.floor(Date.now() / 1000) - 3600, upload: 2e9, download: 18e9, total: 50e9, expire: Math.floor(Date.now() / 1000) + 86400 * 12 }],
   profiles: [
     { id: "a", name: "🇳🇱 Netherlands-1", protocol: "VLESS", server: "nl1.example.com", port: 443, country: "NL", sub_id: "s1", delay: 182, outbound: null, xray: {} },
@@ -27,7 +28,12 @@ export function installMock() {
   mockIPC((cmd, args: any) => {
     if (cmd === "get_snapshot") return snap;
     if (cmd === "get_logs") return ["+0330 2026-12-12 19:40:01 INFO router: updated default interface Ethernet", "+0330 2026-12-12 19:40:01 INFO inbound/mixed[mixed-in]: tcp server started at 127.0.0.1:10820", "+0330 2026-12-12 19:40:01 INFO sing-box started (0.31s)"];
-    if (cmd === "select_profile") { snap.selected = args.id; return null; }
+    if (cmd === "select_profile") {
+      if (snap.phase !== "off" && args.id !== snap.selected) throw "برای تغییر سرور اول «قطع اتصال» را بزن";
+      snap.selected = args.id; setTimeout(() => emit("snapshot", { ...snap })); return null;
+    }
+    if (cmd === "connect" || cmd === "disconnect") { snap.phase = cmd === "connect" ? "on" : "off"; setTimeout(() => emit("snapshot", { ...snap })); return null; }
+    if (cmd === "save_settings") { snap.settings = args.settings; setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "plugin:autostart|is_enabled") return false;
     return null;
   }, { shouldMockEvents: true });
