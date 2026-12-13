@@ -28,6 +28,9 @@ pub struct Profile {
     /// Last measured delay in ms; -1 = failed, -2 = invalid config.
     #[serde(default)]
     pub delay: Option<i32>,
+    /// SSH only: badvpn-udpgw port on the server.
+    #[serde(default)]
+    pub udpgw: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

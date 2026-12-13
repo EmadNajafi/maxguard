@@ -20,6 +20,7 @@ const snap: any = {
     { id: "c", name: "🇩🇪 Germany Reality", protocol: "VLESS", server: "de.example.com", port: 443, country: "DE", sub_id: "s1", delay: 310 },
     { id: "d", name: "Finland TUIC", protocol: "TUIC", server: "fi.example.com", port: 443, country: "FI", sub_id: "s1", delay: 520 },
     { id: "e", name: "US Trojan", protocol: "Trojan", server: "us.example.com", port: 443, country: "US", sub_id: "s1", delay: 1290 },
+    { id: "g", name: "SSH آلمان", protocol: "SSH", server: "ssh.example.com", port: 22, country: "DE", sub_id: null, delay: 95, outbound: { type: "ssh" }, udpgw: 7300 },
     { id: "f", name: "ترکیه شخصی", protocol: "Shadowsocks", server: "1.2.3.4", port: 8388, country: "TR", sub_id: null, delay: -1 },
   ],
   countries,
@@ -32,6 +33,7 @@ export function installMock() {
       if (snap.phase !== "off" && args.id !== snap.selected) throw "برای تغییر سرور اول «قطع اتصال» را بزن";
       snap.selected = args.id; setTimeout(() => emit("snapshot", { ...snap })); return null;
     }
+    if (cmd === "set_udpgw") { const p = snap.profiles.find((x: any) => x.id === args.id); if (p) p.udpgw = args.port; setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "connect" || cmd === "disconnect") { snap.phase = cmd === "connect" ? "on" : "off"; setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "save_settings") { snap.settings = args.settings; setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "plugin:autostart|is_enabled") return false;

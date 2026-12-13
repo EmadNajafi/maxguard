@@ -72,7 +72,9 @@ pub fn clash_api(port: u16, secret: &str) -> Value {
 
 /// Main config used while connected.
 /// `via_xray`: `outbound` is a SOCKS hop to a local Xray process.
-pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str, via_xray: bool) -> Value {
+/// `udpgw`: for SSH with badvpn-udpgw, the local ports of the SOCKS inbound
+/// that leads back through SSH and of the udpgw bridge (see `udpgw.rs`).
+pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str, via_xray: bool, udpgw: Option<(u16, u16)>) -> Value {
     let mut proxy = outbound.clone();
     proxy["tag"] = json!("proxy");
 
@@ -98,6 +100,14 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
     let (dns_ip, _) = remote_dns_server(&s.remote_dns);
     let mut dns_rules = vec![];
     let mut route_rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
+    let mut outbounds = vec![proxy, json!({"type": "direct", "tag": "direct"})];
+    if let Some((in_port, bridge_port)) = udpgw {
+        // The bridge reaches udpgw (on the server's loopback) through SSH,
+        // ahead of the rule that keeps private addresses direct.
+        inbounds.push(json!({"type": "socks", "tag": "udpgw-in", "listen": "127.0.0.1", "listen_port": in_port}));
+        route_rules.push(json!({"inbound": ["udpgw-in"], "outbound": "proxy"}));
+        outbounds.push(json!({"type": "socks", "tag": "udpgw", "server": "127.0.0.1", "server_port": bridge_port, "version": "5"}));
+    }
     if via_xray && s.mode == Mode::Tun {
         // Xray's own connections to the server must leave outside the tunnel,
         // and its lookups of the server name must not need the proxy.
@@ -118,6 +128,10 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
         // Applied before the final route so proxied TLS handshakes are fragmented.
         route_rules.push(json!({"action": "route-options", "tls_record_fragment": true}));
     }
+    if udpgw.is_some() {
+        // SSH carries only TCP: UDP that isn't sent direct goes through udpgw.
+        route_rules.push(json!({"network": ["udp"], "outbound": "udpgw"}));
+    }
 
     let mut cfg = json!({
         "log": {"level": "info", "timestamp": true},
@@ -130,7 +144,7 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
             "final": "remote",
         },
         "inbounds": inbounds,
-        "outbounds": [proxy, {"type": "direct", "tag": "direct"}],
+        "outbounds": outbounds,
         "route": {
             "rules": route_rules,
             "rule_set": rule_sets,
@@ -188,6 +202,8 @@ mod tests {
         "ss://2022-blake3-aes-128-gcm:WFhYWFhYWFhYWFhYWFhYWA%3D%3D@1.2.3.4:443#ss22",
         "hy2://pass@ex.com:443?sni=ex.com&insecure=1&obfs=salamander&obfs-password=ob&mport=20000-30000#hy",
         "tuic://0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e:pw@ex.com:443?congestion_control=bbr&alpn=h3&sni=ex.com#tuic",
+        "ssh://ali:pw@ex.com:22#ssh",
+        "ssh://ali:pw@ex.com:22?udpgw=7300#ssh-udpgw",
     ];
 
     fn res() -> PathBuf {
@@ -210,7 +226,7 @@ mod tests {
             for mode in [Mode::Proxy, Mode::Tun] {
                 for frag in [false, true] {
                     let s = Settings { mode, tls_fragment: frag, ..Default::default() };
-                    let cfg = build(&p.outbound, &s, &rules, 19999, "x", false);
+                    let cfg = build(&p.outbound, &s, &rules, 19999, "x", false, p.udpgw.map(|_| (20001, 20002)));
                     let path = dir.join(format!("c{i}.json"));
                     std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
                     if let Err(e) = crate::core::check(&exe, &path, &dir) {
@@ -222,7 +238,7 @@ mod tests {
         // The Xray hop (SOCKS to local Xray) in both modes.
         for mode in [Mode::Proxy, Mode::Tun] {
             let s = Settings { mode, tls_fragment: true, ..Default::default() };
-            let cfg = build(&crate::xray::socks_outbound(20000), &s, &rules, 19999, "x", true);
+            let cfg = build(&crate::xray::socks_outbound(20000), &s, &rules, 19999, "x", true, None);
             let path = dir.join("cx.json");
             std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
             if let Err(e) = crate::core::check(&exe, &path, &dir) {

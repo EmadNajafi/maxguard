@@ -1,5 +1,6 @@
 #[macro_use]
 mod i18n;
+mod udpgw;
 mod config;
 mod core;
 mod geo;
@@ -47,6 +48,8 @@ pub struct App {
     store: Mutex<Store>,
     core: Mutex<Option<core::Core>>,
     xray_core: Mutex<Option<core::Core>>,
+    /// UDP-over-SSH bridge while connected to an SSH server with udpgw.
+    udpgw: Mutex<Option<udpgw::Bridge>>,
     /// Core carrying the current connection: "sing-box" or "Xray".
     engine: Mutex<Option<String>>,
     phase: Mutex<Phase>,
@@ -239,6 +242,7 @@ fn new_profile(p: links::ParsedLink, sub_id: Option<String>) -> Profile {
         port: p.port,
         outbound: p.outbound,
         xray: p.xray,
+        udpgw: p.udpgw,
         country_src: country.as_ref().map(|_| "name".to_string()),
         country,
         sub_id,
@@ -528,6 +532,23 @@ fn rename_profile(app: AppHandle, id: String, name: String) {
     emit_snapshot(&app);
 }
 
+/// SSH only: badvpn-udpgw port on the server (None or 0 = off). Used from the next connection.
+#[tauri::command]
+fn set_udpgw(app: AppHandle, id: String, port: Option<u16>) -> Result<(), String> {
+    let st = app.state::<App>();
+    {
+        let mut s = st.store.lock().unwrap();
+        let p = s.profiles.iter_mut().find(|p| p.id == id).ok_or_else(|| tr!("سرور پیدا نشد", "Server not found"))?;
+        if p.outbound["type"] != "ssh" {
+            return Err(tr!("UDPGW فقط برای اکانت SSH است", "UDPGW is only for SSH accounts"));
+        }
+        p.udpgw = port.filter(|p| *p != 0);
+    }
+    st.save();
+    emit_snapshot(&app);
+    Ok(())
+}
+
 #[tauri::command]
 fn set_profile_country(app: AppHandle, id: String, country: Option<String>) {
     let st = app.state::<App>();
@@ -608,6 +629,7 @@ fn do_disconnect(app: &AppHandle) {
     if let Some(mut c) = st.xray_core.lock().unwrap().take() {
         c.kill();
     }
+    st.udpgw.lock().unwrap().take();
     *st.engine.lock().unwrap() = None;
     winsys::restore_system_proxy();
     *st.connected_id.lock().unwrap() = None;
@@ -698,7 +720,23 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     let clash_port = core::free_port();
     let secret = core::random_secret();
     let (geoip, geosite) = st.rule_paths();
-    let cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray);
+    // SSH carries only TCP; with udpgw on the server, UDP goes through a local bridge.
+    let udpgw_ports = match profile.udpgw.filter(|_| !via_xray && profile.outbound["type"] == "ssh") {
+        Some(gw_port) => {
+            let in_port = core::free_port();
+            match udpgw::start(in_port, gw_port).await {
+                Ok(b) => {
+                    let ports = (in_port, b.port);
+                    *st.udpgw.lock().unwrap() = Some(b);
+                    st.push_log(format!("UDPGW: 127.0.0.1:{gw_port}"));
+                    Some(ports)
+                }
+                Err(e) => return fail(&app, format!("UDPGW: {e}")),
+            }
+        }
+        None => None,
+    };
+    let cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray, udpgw_ports);
     let cfg_path = run.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
 
@@ -1065,6 +1103,7 @@ pub fn run() {
                 store: Mutex::new(store),
                 core: Mutex::new(None),
                 xray_core: Mutex::new(None),
+                udpgw: Mutex::new(None),
                 engine: Mutex::new(None),
                 phase: Mutex::new(Phase::Off),
                 error: Mutex::new(None),
@@ -1151,6 +1190,7 @@ pub fn run() {
             rename_subscription,
             delete_profile,
             rename_profile,
+            set_udpgw,
             set_profile_country,
             select_profile,
             save_settings,

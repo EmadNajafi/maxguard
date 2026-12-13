@@ -29,6 +29,34 @@
 }
 
 /* Light theme: warm paper with deep gold, same layout. */
+/* Midnight: navy with brand gold. */
+:root[data-theme="midnight"] {
+  --bg: #0a0f1c; --panel: #111829; --panel-2: #18213a; --line: #1f2a44; --line-2: #2c3a5c;
+  --ink: #e8edf8; --muted: #8e9bb8; --dim: #6b7894; --accent: #f5c842; --accent-ink: #1a1200; --accent-text: #f5c842;
+  --home: #6fd0ff; --land: #1c2742; --dot: #56627e; --hover: rgba(255, 255, 255, .03);
+  --sel-bg: rgba(245, 200, 66, .08); --chip-sel: rgba(245, 200, 66, .12);
+  --logs-bg: #070b15; --logs-ink: #c9d3ea; --thumb-hover: #3d4d74; --backdrop: rgba(3, 6, 14, .7);
+  color-scheme: dark;
+}
+/* Emerald: forest green with mint. */
+:root[data-theme="emerald"] {
+  --bg: #07120e; --panel: #0d1b16; --panel-2: #13251e; --line: #1a3029; --line-2: #264438;
+  --ink: #e6f4ee; --muted: #8fb3a4; --dim: #6a8c7e; --accent: #3ee6a0; --accent-ink: #04140d; --accent-text: #3ee6a0;
+  --home: #f5c842; --good: #7cf0bf; --land: #16302a; --dot: #4f7366; --hover: rgba(255, 255, 255, .03);
+  --sel-bg: rgba(62, 230, 160, .08); --chip-sel: rgba(62, 230, 160, .12);
+  --logs-bg: #040c09; --logs-ink: #cfe6dc; --thumb-hover: #2f5a4a; --backdrop: rgba(2, 8, 6, .7);
+  color-scheme: dark;
+}
+/* Nebula: night purple with lilac and pink. */
+:root[data-theme="nebula"] {
+  --bg: #0e0a1a; --panel: #161027; --panel-2: #1e1634; --line: #2a2045; --line-2: #3b2e60;
+  --ink: #efeafb; --muted: #a79cc4; --dim: #7f75a0; --accent: #b78cff; --accent-ink: #160b2e; --accent-text: #c4a1ff;
+  --home: #ff8fd1; --land: #251c3e; --dot: #625788; --hover: rgba(255, 255, 255, .03);
+  --sel-bg: rgba(183, 140, 255, .1); --chip-sel: rgba(183, 140, 255, .14);
+  --logs-bg: #090614; --logs-ink: #ddd3f5; --thumb-hover: #4e3f7d; --backdrop: rgba(6, 3, 14, .7);
+  color-scheme: dark;
+}
+
 :root[data-theme="light"] {
   --bg: #f6f2e9;
   --panel: #fffdf8;
@@ -223,3 +251,11 @@ input[type="number"] { width: 100px; direction: ltr; }
 
 /* Light theme: slightly softer shadows of panels */
 :root[data-theme="light"] .panel, :root[data-theme="light"] .card, :root[data-theme="light"] .group { box-shadow: 0 1px 2px rgba(60, 45, 10, .06); }
+
+/* Theme picker */
+.opt.opt-col { flex-direction: column; align-items: stretch; gap: 10px; }
+.themes { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.themes button { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 8px 4px; background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 10px; font-size: 12px; color: var(--muted); }
+.themes button i { position: relative; width: 100%; height: 30px; border-radius: 6px; border: 1px solid rgba(128, 128, 128, .35); }
+.themes button i b { position: absolute; bottom: 6px; inset-inline-start: 8px; width: 14px; height: 14px; border-radius: 50%; }
+.themes button.on { border-color: var(--accent); color: var(--ink); font-weight: 700; box-shadow: 0 0 0 1px var(--accent); }

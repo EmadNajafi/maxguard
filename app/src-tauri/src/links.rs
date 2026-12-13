@@ -17,6 +17,9 @@ pub struct ParsedLink {
     pub outbound: Value,
     /// Xray outbound without `tag`, when Xray can run this link.
     pub xray: Option<Value>,
+    /// SSH only: badvpn-udpgw port on the server, for UDP (games, calls).
+    #[serde(default)]
+    pub udpgw: Option<u16>,
 }
 
 pub fn decode_b64(s: &str) -> Option<Vec<u8>> {
@@ -247,6 +250,7 @@ fn parse_vless(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw: None,
     })
 }
 
@@ -277,6 +281,7 @@ fn parse_trojan(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw: None,
     })
 }
 
@@ -342,6 +347,7 @@ fn parse_vmess(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw: None,
     })
 }
 
@@ -395,6 +401,7 @@ fn parse_ss(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw: None,
     })
 }
 
@@ -455,6 +462,7 @@ fn parse_hy2(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw: None,
     })
 }
 
@@ -489,6 +497,7 @@ fn parse_tuic(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw: None,
     })
 }
 
@@ -527,6 +536,11 @@ fn parse_ssh(rest: &str) -> Result<ParsedLink, String> {
     if let Some(hk) = non_empty(q.get("hostkey")) {
         ob["host_key"] = json!([hk]);
     }
+    // `udpgw=7300` sends UDP through badvpn-udpgw on the server; 0 or absent: none.
+    let udpgw = match non_empty(q.get("udpgw")) {
+        Some(p) => Some(p.parse::<u16>().map_err(|_| tr!("پورت UDPGW نامعتبر: {p}", "Invalid UDPGW port: {p}"))?).filter(|p| *p != 0),
+        None => None,
+    };
     Ok(ParsedLink {
         name: u.name.unwrap_or_else(|| default_name(&u.host, port)),
         protocol: "SSH".into(),
@@ -534,6 +548,7 @@ fn parse_ssh(rest: &str) -> Result<ParsedLink, String> {
         port,
         outbound: ob,
         xray: None,
+        udpgw,
     })
 }
 
@@ -576,6 +591,7 @@ pub fn parse_link(link: &str) -> Result<ParsedLink, String> {
             port: x.port,
             outbound: Value::Null,
             xray: Some(x.outbound),
+            udpgw: None,
         }),
         (Err(e), Some(Err(xe))) if e.contains("sing-box") => Err(xe),
         (Err(e), _) => Err(e),
@@ -619,6 +635,11 @@ mod tests {
         assert!(k.outbound.get("password").is_none());
         assert!(super::parse_link("ssh://root@1.2.3.4:22").is_err());
         assert!(super::is_link("ssh://a:b@c:22"));
+        assert_eq!(p.udpgw, None);
+        let g = super::parse_link("ssh://a:b@c:22?udpgw=7300").unwrap();
+        assert_eq!(g.udpgw, Some(7300));
+        assert!(g.outbound.get("udpgw").is_none());
+        assert!(super::parse_link("ssh://a:b@c:22?udpgw=x").is_err());
     }
 
     use super::*;

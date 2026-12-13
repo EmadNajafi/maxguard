@@ -295,7 +295,7 @@ mod live_tests {
             let mixed = 22000 + i as u16;
             let s = Settings { mode: Mode::Proxy, mixed_port: mixed, bypass_iran: true, ..Default::default() };
             let clash = free_port();
-            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec", false);
+            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec", false, None);
             // Our target is on localhost, which normally goes direct; force it through the proxy.
             cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
             let cpath = dir.join(format!("client{i}.json"));
@@ -360,7 +360,7 @@ mod live_tests {
                 let mixed = free_port();
                 let s = Settings { mode: Mode::Proxy, mixed_port: mixed, tls_fragment: frag, ..Default::default() };
                 let clash = free_port();
-                let mut cfg = build(&crate::xray::socks_outbound(socks), &s, &rules, clash, "sec", true);
+                let mut cfg = build(&crate::xray::socks_outbound(socks), &s, &rules, clash, "sec", true, None);
                 cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
                 let cpath = dir.join(format!("sc{i}.json"));
                 std::fs::write(&cpath, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();

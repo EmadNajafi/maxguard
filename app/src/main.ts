@@ -13,6 +13,7 @@ interface Profile {
   id: string; name: string; protocol: string; server: string; port: number;
   country?: string | null; country_src?: string | null; sub_id?: string | null; delay?: number | null;
   outbound?: unknown; xray?: unknown;
+  udpgw?: number | null;
 }
 interface Sub {
   id: string; name: string; url: string; updated_at?: number | null; upload?: number | null;
@@ -21,7 +22,7 @@ interface Sub {
 interface Settings {
   mode: "proxy" | "tun"; bypass_iran: boolean; tls_fragment: boolean; remote_dns: string;
   mixed_port: number; allow_lan: boolean; auto_connect: boolean; core: "auto" | "xray";
-  lang: Lang; lang_chosen: boolean; theme: "dark" | "light" | "system";
+  lang: Lang; lang_chosen: boolean; theme: ThemeName | "system";
 }
 interface IpInfo { ip: string; country?: string | null; city?: string | null; lat?: number | null; lon?: number | null; }
 interface Country { code: string; lat: number; lon: number; fa: string; }
@@ -329,10 +330,11 @@ function renderServers() {
     const d = fmtDelay(p.delay);
     return `<div class="row ${p.id === snap!.selected ? "sel" : ""}" data-id="${esc(p.id)}">
       <span class="cc" title="${esc(countryName(p.country))}">${esc(p.country ?? "?")}</span>
-      <div class="nm"><div>${esc(p.name)}</div><div class="proto">${esc(p.protocol)}${p.outbound === null ? " · Xray" : ""} · ${esc(p.server)}:${p.port}</div></div>
+      <div class="nm"><div>${esc(p.name)}</div><div class="proto">${esc(p.protocol)}${p.outbound === null ? " · Xray" : ""}${p.udpgw ? " · UDPGW " + p.udpgw : ""} · ${esc(p.server)}:${p.port}</div></div>
       <span class="delay ${d.c}">${d.t}</span>
       <button class="iconbtn" data-act="test" data-id="${esc(p.id)}">${t("row.test")}</button>
       <button class="iconbtn" data-act="country" data-id="${esc(p.id)}">${t("row.country")}</button>
+      ${p.protocol === "SSH" ? `<button class="iconbtn" data-act="udpgw" data-id="${esc(p.id)}" title="${t("ssh.udpgw")}">UDPGW</button>` : ""}
       <button class="iconbtn" data-act="rename" data-id="${esc(p.id)}">${t("row.rename")}</button>
       <button class="iconbtn danger" data-act="del" data-id="${esc(p.id)}">${t("btn.delete")}</button></div>`;
   };
@@ -366,6 +368,17 @@ $("serverList").addEventListener("click", async (e) => {
     const id = btn.dataset.id!;
     const p = snap?.profiles.find((x) => x.id === id);
     if (btn.dataset.act === "del" && p && (await confirmModal(t("del.server.title"), t("del.server.text", { n: p.name }), t("btn.delete")))) call("delete_profile", { id });
+    if (btn.dataset.act === "udpgw" && p) {
+      const v = await promptModal(t("ssh.udpgwPrompt"), p.udpgw ? String(p.udpgw) : "");
+      if (v != null) {
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 0 || n > 65535) toast(t("ssh.udpgw") + ": 1–65535", true);
+        else {
+          try { await invoke("set_udpgw", { id, port: n || null }); toast(t("ssh.udpgwSaved")); }
+          catch (e) { handleError(String(e)); }
+        }
+      }
+    }
     if (btn.dataset.act === "rename" && p) {
       const n = await promptModal(t("rename.title"), p.name);
       if (n) call("rename_profile", { id, name: n });
@@ -428,6 +441,7 @@ function sshModal() {
       <label class="filebtn small">${t("ssh.keyFile")}<input type="file" id="sKeyFile" hidden /></label>
       ${field("sKeyPass", t("ssh.keyPass"), "password", 'dir="ltr" autocomplete="off"')}
     </div>
+    ${field("sGw", t("ssh.udpgw"), "number", 'min="1" max="65535" placeholder="7300"')}
     ${field("sName", t("ssh.name"))}
     <p class="small">${t("ssh.udpNote")}</p>
     <div class="actions"><button class="primary" id="mOk">${t("add.go")}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
@@ -459,6 +473,9 @@ function sshModal() {
       const kp = $<HTMLInputElement>("sKeyPass").value;
       if (kp) q.push("pkp=" + enc(kp));
     }
+    const gw = val("sGw");
+    if (gw && !(+gw >= 1 && +gw <= 65535)) return toast(t("ssh.udpgw") + ": 1–65535", true);
+    if (gw) q.push("udpgw=" + gw);
     const name = val("sName");
     const link = `ssh://${enc(user)}${pass ? ":" + enc(pass) : ""}@${hostPart}:${port}${q.length ? "?" + q.join("&") : ""}${name ? "#" + enc(name) : ""}`;
     closeModal();
@@ -528,7 +545,8 @@ async function renderSettings() {
   </div>
   <div class="card"><h3>${t("set.app")}</h3>
     ${opt("set.lang", "set.langHint", seg("lang", s.lang === "en" ? "en" : "fa", [["fa", "فارسی"], ["en", "English"]]))}
-    ${opt("set.theme", "set.themeHint", seg("theme", s.theme ?? "dark", [["dark", t("theme.dark")], ["light", t("theme.light")], ["system", t("theme.system")]]))}
+    <div class="opt opt-col"><div class="txt"><div>${t("set.theme")}</div><div>${t("set.themeHint")}</div></div>
+      <div class="themes">${THEMES.map(([id, label, bg, ac]) => `<button data-theme="${id}" class="${(s.theme ?? "dark") === id ? "on" : ""}" aria-pressed="${(s.theme ?? "dark") === id}"><i style="background:${bg}"><b style="background:${ac}"></b></i>${t(label)}</button>`).join("")}</div></div>
     ${opt("set.autostart", "set.autostartHint", sw("optAutostart", autostartOn))}
     ${opt("set.autoConnect", "set.autoConnectHint", sw("optAuto", s.auto_connect))}
     ${opt("set.port", "set.portHint", `<input type="number" id="optPort" min="1024" max="65535" value="${s.mixed_port}" />`)}
@@ -542,7 +560,7 @@ async function renderSettings() {
   document.querySelectorAll<HTMLButtonElement>(".seg button[data-mode]").forEach((b) => (b.onclick = () => save({ mode: b.dataset.mode as Settings["mode"] })));
   document.querySelectorAll<HTMLButtonElement>(".seg button[data-core]").forEach((b) => (b.onclick = () => save({ core: b.dataset.core as Settings["core"] })));
   document.querySelectorAll<HTMLButtonElement>(".seg button[data-lang]").forEach((b) => (b.onclick = () => save({ lang: b.dataset.lang as Lang, lang_chosen: true })));
-  document.querySelectorAll<HTMLButtonElement>(".seg button[data-theme]").forEach((b) => (b.onclick = () => save({ theme: b.dataset.theme as Settings["theme"] })));
+  document.querySelectorAll<HTMLButtonElement>(".themes button[data-theme]").forEach((b) => (b.onclick = () => save({ theme: b.dataset.theme as Settings["theme"] })));
   const el = document.getElementById("btnElevate");
   if (el) el.onclick = () => call("restart_as_admin");
   ($("optBypass") as HTMLInputElement).onchange = (e) => save({ bypass_iran: (e.target as HTMLInputElement).checked });
@@ -579,6 +597,16 @@ $("btnClearLogs").onclick = () => { logLines = []; renderLogs(); };
 // ---------- wiring ----------
 let lastSettingsJson = "";
 // ---------- language and theme ----------
+type ThemeName = "dark" | "light" | "midnight" | "emerald" | "nebula";
+/** Theme picker entries: id, label key, background and accent swatches. */
+const THEMES: [ThemeName | "system", Key, string, string][] = [
+  ["dark", "theme.dark", "#0c0b09", "#f5c842"],
+  ["light", "theme.light", "#f6f2e9", "#e0a817"],
+  ["system", "theme.system", "linear-gradient(135deg,#0c0b09 50%,#f6f2e9 50%)", "#f5c842"],
+  ["midnight", "theme.midnight", "#0a0f1c", "#f5c842"],
+  ["emerald", "theme.emerald", "#07120e", "#3ee6a0"],
+  ["nebula", "theme.nebula", "#0e0a1a", "#b78cff"],
+];
 /** Asked once, on first launch. English is the default and listed first. */
 let langAsked = false;
 function askLanguage() {
@@ -606,7 +634,8 @@ const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
 let lookKey = "";
 function applyLook(st: Settings) {
   const lang: Lang = st.lang === "en" ? "en" : "fa";
-  const theme = st.theme === "system" ? (darkQuery.matches ? "dark" : "light") : st.theme === "light" ? "light" : "dark";
+  const known = THEMES.some(([id]) => id === st.theme);
+  const theme = st.theme === "system" ? (darkQuery.matches ? "dark" : "light") : known ? st.theme : "dark";
   const key = lang + theme;
   if (key === lookKey) return;
   const langChanged = !lookKey.startsWith(lang);
