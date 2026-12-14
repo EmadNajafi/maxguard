@@ -1,6 +1,7 @@
 #[macro_use]
 mod i18n;
 mod udpgw;
+mod bridge;
 mod config;
 mod core;
 mod geo;
@@ -24,6 +25,9 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 const UA: &str = "v2rayN/7.0";
+
+/// A server test or "fastest" search started from the extension is running.
+static EXT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct IpInfo {
@@ -64,6 +68,9 @@ pub struct App {
     geodb: geo::GeoDb,
     /// Tray menu items: connect/disconnect, show, quit.
     tray_items: Mutex<Vec<MenuItem<tauri::Wry>>>,
+    /// Latest live numbers while connected (ping, jitter, loss, speed), for
+    /// the browser extension.
+    live: Mutex<Value>,
 }
 
 #[derive(Serialize, Clone)]
@@ -699,6 +706,7 @@ fn do_disconnect(app: &AppHandle) {
     *st.connected_id.lock().unwrap() = None;
     *st.connected_at.lock().unwrap() = None;
     *st.exit.lock().unwrap() = None;
+    *st.live.lock().unwrap() = json!({});
     *st.phase.lock().unwrap() = Phase::Off;
 }
 
@@ -836,7 +844,7 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     if st.generation.load(Ordering::SeqCst) != run_id {
         return Ok(());
     }
-    if settings.mode == Mode::Proxy {
+    if settings.mode == Mode::Proxy && !settings.browser_only {
         if let Err(e) = winsys::set_system_proxy(settings.mixed_port) {
             st.push_log(tr!("تنظیم پراکسی سیستم ناموفق بود: {e}", "Setting the system proxy failed: {e}"));
         }
@@ -877,6 +885,11 @@ fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String) {
                     None => (0, 0),
                 };
                 last = Some((up, down));
+                {
+                    let mut l = st.live.lock().unwrap();
+                    l["down"] = json!(sd);
+                    l["up"] = json!(su);
+                }
                 let _ = app.emit("stats", json!({"up": su, "down": sd, "upTotal": up, "downTotal": down}));
             }
         }
@@ -901,6 +914,13 @@ fn spawn_quality(app: AppHandle, run_id: u64, clash_port: u16, secret: String, m
             }
             samples.push_back(d);
             let (ping, jitter, loss) = core::quality(samples.make_contiguous());
+            {
+                let st = app.state::<App>();
+                let mut l = st.live.lock().unwrap();
+                l["ping"] = json!(ping);
+                l["jitter"] = json!(jitter);
+                l["loss"] = json!(loss);
+            }
             let _ = app.emit("quality", json!({"ping": ping, "jitter": jitter, "loss": loss, "n": samples.len()}));
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -1216,6 +1236,88 @@ async fn refresh_home(app: AppHandle) -> Option<IpInfo> {
 
 // ---------- app ----------
 
+// ---------- browser extension ----------
+
+/// What the extension sees: no server addresses, keys or subscription links.
+fn ext_state(app: &AppHandle) -> Value {
+    let st = app.state::<App>();
+    let s = st.store.lock().unwrap();
+    let servers: Vec<Value> = s
+        .profiles
+        .iter()
+        .map(|p| json!({"id": p.id, "name": p.name, "country": p.country, "delay": p.delay, "group": p.sub_id, "protocol": p.protocol}))
+        .collect();
+    let groups: Vec<Value> = s.subs.iter().map(|g| json!({"id": g.id, "name": g.name})).collect();
+    let ip = |i: &Option<IpInfo>| i.as_ref().map(|i| json!({"ip": i.ip, "country": i.country}));
+    json!({
+        "phase": *st.phase.lock().unwrap(),
+        "error": *st.error.lock().unwrap(),
+        "selected": s.selected,
+        "connected_id": *st.connected_id.lock().unwrap(),
+        "connected_at": *st.connected_at.lock().unwrap(),
+        "now": now_secs(),
+        "mode": s.settings.mode,
+        "browser_only": s.settings.browser_only,
+        "port": s.settings.mixed_port,
+        "lang": s.settings.lang,
+        "theme": s.settings.theme,
+        "home": ip(&st.home.lock().unwrap()),
+        "exit": ip(&st.exit.lock().unwrap()),
+        "live": *st.live.lock().unwrap(),
+        "busy": EXT_BUSY.load(Ordering::SeqCst),
+        "servers": servers,
+        "groups": groups,
+    })
+}
+
+/// Requests from the extension. Only these commands exist; long ones start
+/// in the background and the extension follows them through "state".
+async fn ext_command(app: AppHandle, cmd: String, args: Value) -> Result<Value, String> {
+    let off = || *app.state::<App>().phase.lock().unwrap() == Phase::Off;
+    match cmd.as_str() {
+        "state" => {}
+        "show" => show_main(&app),
+        "select" => select_profile(app.clone(), args["id"].as_str().unwrap_or_default().to_string()).await?,
+        "connect" | "connect_best" | "test" => {
+            if cmd != "test" && !off() {
+                return Ok(ext_state(&app));
+            }
+            let h = app.clone();
+            let ids = args["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+            let long = cmd != "connect";
+            if long && EXT_BUSY.swap(true, Ordering::SeqCst) {
+                return Ok(ext_state(&app));
+            }
+            tauri::async_runtime::spawn(async move {
+                let r = match cmd.as_str() {
+                    "connect" => do_connect(h.clone()).await,
+                    "connect_best" => connect_best(h.clone()).await,
+                    _ => test_delays(h.clone(), ids).await,
+                };
+                // Admin rights are asked for in the app window.
+                if long {
+                    EXT_BUSY.store(false, Ordering::SeqCst);
+                }
+                if matches!(&r, Err(e) if e == "need_admin") {
+                    show_main(&h);
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        "disconnect" => {
+            do_disconnect(&app);
+            emit_snapshot(&app);
+        }
+        "browser_only" => {
+            let mut s = app.state::<App>().store.lock().unwrap().settings.clone();
+            s.browser_only = args["on"].as_bool().unwrap_or(false);
+            save_settings(app.clone(), s).await?;
+        }
+        _ => return Err("unknown command".into()),
+    }
+    Ok(ext_state(&app))
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
@@ -1259,6 +1361,11 @@ impl NoWindow for std::process::Command {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if bridge::is_host_launch() {
+        // Started by a browser for the MaxGuard extension: relay its messages.
+        bridge::run_host();
+        return;
+    }
     if std::env::args().any(|a| a == "--restore-proxy") {
         // Started from RunOnce after an unclean exit: put the proxy back and quit.
         winsys::restore_system_proxy();
@@ -1301,7 +1408,16 @@ pub fn run() {
                 generation: AtomicU64::new(0),
                 geodb,
                 tray_items: Mutex::new(vec![]),
+                live: Mutex::new(json!({})),
             });
+            bridge::register(&app.state::<App>().data_dir);
+            {
+                let h = app.handle().clone();
+                bridge::serve(app.state::<App>().data_dir.clone(), move |cmd, args| {
+                    let h = h.clone();
+                    async move { ext_command(h, cmd, args).await }
+                });
+            }
 
             let toggle = MenuItem::with_id(app, "toggle", tr!("اتصال", "Connect"), true, None::<&str>)?;
             let show = MenuItem::with_id(app, "show", tr!("نمایش برنامه", "Show MaxGuard"), true, None::<&str>)?;
@@ -1419,6 +1535,7 @@ pub fn run() {
         .run(|app, ev| {
             if let tauri::RunEvent::Exit = ev {
                 do_disconnect(app);
+                bridge::stop(&app.state::<App>().data_dir);
             }
         });
 }

@@ -161,6 +161,8 @@ const D = {
   "theme.system": ["مثل ویندوز", "Match Windows"],
   "set.autostart": ["اجرا با روشن شدن ویندوز", "Start with Windows"],
   "set.autostartHint": ["برنامه کنار ساعت ویندوز باز می‌شود.", "MaxGuard opens in the notification area."],
+  "set.browserOnly": ["فقط مرورگر از VPN رد شود", "Only the browser uses the VPN"],
+  "set.browserOnlyHint": ["پراکسی ویندوز تنظیم نمی‌شود؛ فقط مرورگری که اکستنشن MaxGuard دارد از اتصال استفاده می‌کند.", "The Windows proxy is left alone; only a browser with the MaxGuard extension uses the connection."],
   "set.autoConnect": ["اتصال خودکار هنگام باز شدن", "Connect on launch"],
   "set.autoConnectHint": ["به آخرین سرور انتخابی وصل می‌شود.", "Connects to the last selected server."],
   "set.port": ["پورت پراکسی محلی", "Local proxy port"],

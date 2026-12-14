@@ -24,7 +24,7 @@ interface Sub {
 }
 interface Settings {
   mode: "proxy" | "tun"; bypass_iran: boolean; tls_fragment: boolean; remote_dns: string;
-  mixed_port: number; allow_lan: boolean; auto_connect: boolean; core: "auto" | "xray";
+  mixed_port: number; allow_lan: boolean; auto_connect: boolean; browser_only?: boolean; core: "auto" | "xray";
   lang: Lang; lang_chosen: boolean; theme: ThemeName | "system";
 }
 interface IpInfo { ip: string; country?: string | null; city?: string | null; lat?: number | null; lon?: number | null; }
@@ -735,6 +735,7 @@ async function renderSettings() {
   <div class="card"><h3>${t("set.connection")}</h3>
     ${opt("set.mode", "set.modeHint", seg("mode", s.mode, [["proxy", t("mode.proxy")], ["tun", "TUN"]]))}
     ${opt("set.core", "set.coreHint", seg("core", s.core === "xray" ? "xray" : "auto", [["auto", t("set.auto")], ["xray", "Xray"]]))}
+    ${s.mode === "proxy" ? opt("set.browserOnly", "set.browserOnlyHint", sw("optBrowserOnly", !!s.browser_only)) : ""}
     ${s.mode === "tun" && !snap.elevated ? `<div class="note">${t("set.tunNote")} <button id="btnElevate">${t("admin.restart")}</button></div>` : ""}
   </div>
   <div class="card"><h3>${t("set.routing")}</h3>
@@ -772,6 +773,8 @@ async function renderSettings() {
   ($("optFrag") as HTMLInputElement).onchange = (e) => save({ tls_fragment: (e.target as HTMLInputElement).checked });
   ($("optDns") as HTMLSelectElement).onchange = (e) => save({ remote_dns: (e.target as HTMLSelectElement).value });
   ($("optAuto") as HTMLInputElement).onchange = (e) => save({ auto_connect: (e.target as HTMLInputElement).checked });
+  const bo = document.getElementById("optBrowserOnly") as HTMLInputElement | null;
+  if (bo) bo.onchange = () => save({ browser_only: bo.checked });
   ($("optLan") as HTMLInputElement).onchange = (e) => save({ allow_lan: (e.target as HTMLInputElement).checked });
   ($("optPort") as HTMLInputElement).onchange = (e) => {
     const v = Number((e.target as HTMLInputElement).value);

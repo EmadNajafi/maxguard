@@ -31,6 +31,9 @@ pub struct Settings {
     pub lang_chosen: bool,
     /// graphite, aurora, sunset, ocean, neon, cloud or "system".
     pub theme: String,
+    /// Proxy mode only: leave the Windows proxy alone so only browsers with
+    /// the MaxGuard extension use the connection.
+    pub browser_only: bool,
 }
 
 impl Default for Settings {
@@ -47,6 +50,7 @@ impl Default for Settings {
             lang: "en".into(),
             lang_chosen: false,
             theme: "graphite".into(),
+            browser_only: false,
         }
     }
 }
