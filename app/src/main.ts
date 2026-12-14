@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { readText } from "@tauri-apps/plugin-clipboard-manager";
 import { enable as enableAutostart, disable as disableAutostart, isEnabled as autostartEnabled } from "@tauri-apps/plugin-autostart";
+import { getVersion } from "@tauri-apps/api/app";
 import jsQR from "jsqr";
 import land from "./land.json";
 import { parseLink, buildLink, PARAM_OPTIONS, PARAM_LABELS, SS_METHODS, type LinkParts } from "./linkedit";
@@ -36,6 +37,32 @@ interface Snapshot {
 
 let snap: Snapshot | null = null;
 let stats = { up: 0, down: 0, upTotal: 0, downTotal: 0 };
+type Quality = { ping: number | null; jitter: number | null; loss: number; n: number };
+let quality: Quality | null = null;
+let liveDelay: number | null = null;
+
+/** Live ping and the stability line under the status, while connected. */
+function renderQuality() {
+  const box = $("quality");
+  const on = snap?.phase === "on";
+  box.classList.toggle("hidden", !on);
+  $("stPingBox").title = on ? t("stat.ping") : t("stat.pingOff");
+  $("stDelayBox").title = t("stat.delay");
+  $("stDelay").textContent = on && liveDelay ? `${liveDelay}ms` : "—";
+  if (!on) return;
+  box.title = t("q.tip");
+  if (!quality) {
+    box.className = "quality";
+    box.textContent = t("q.measuring");
+    return;
+  }
+  const { ping, jitter, loss } = quality;
+  $("stPing").textContent = ping ? `${ping}ms` : "—";
+  const level = loss >= 20 || (jitter ?? 0) > 150 ? "bad" : loss > 0 || (jitter ?? 0) > 60 ? "fair" : "good";
+  box.className = "quality q-" + level;
+  const j = jitter == null ? "—" : `\u2066±${jitter}ms\u2069`;
+  box.innerHTML = `<span>${t(("q." + level) as Key)}</span><span class="qd">${esc(t("q.detail", { j, l: loss }))}</span>`;
+}
 let filterCountry: string | null = null;
 let testing = false;
 let logLines: string[] = [];
@@ -269,7 +296,9 @@ function renderHome() {
   const btn = $<HTMLButtonElement>("connectBtn");
   btn.className = "connect" + (phase === "on" ? " on" : phase === "connecting" ? " wait" : "");
   btn.textContent = phase === "on" ? t("btn.disconnect") : phase === "connecting" ? t("btn.cancel") : t("btn.connect");
+  if (phase !== "on") { quality = null; liveDelay = null; }
   $("stPing").textContent = sel?.delay && sel.delay > 0 ? `${sel.delay}ms` : "—";
+  renderQuality();
   if (phase !== "on") {
     $("stDown").textContent = "—";
     $("stUp").textContent = "—";
@@ -635,6 +664,64 @@ $("btnUpdateSubs").onclick = async () => {
 
 // ---------- settings ----------
 let autostartOn = false;
+// ---------- updates ----------
+let appVersion = "";
+
+type UpdState =
+  | { s: "idle" } | { s: "checking" } | { s: "latest" } | { s: "error"; msg: string }
+  | { s: "available"; version: string; notes?: string | null }
+  | { s: "downloading"; version: string; got: number; total: number | null }
+  | { s: "installing" };
+let upd: UpdState = { s: "idle" };
+
+function renderUpdate() {
+  const box = document.getElementById("updBox");
+  const btn = document.getElementById("btnUpd") as HTMLButtonElement | null;
+  if (!box || !btn) return;
+  btn.disabled = upd.s === "checking" || upd.s === "downloading" || upd.s === "installing";
+  btn.textContent = upd.s === "checking" ? t("upd.checking") : t("upd.check");
+  switch (upd.s) {
+    case "latest": box.innerHTML = `<div class="upd ok">${t("upd.latest")}</div>`; break;
+    case "error": box.innerHTML = `<div class="upd bad">${esc(upd.msg)}</div>`; break;
+    case "available":
+      box.innerHTML = `<div class="upd new"><b>${t("upd.available", { v: esc(upd.version) })}</b>
+        ${upd.notes ? `<div class="notes" dir="auto">${esc(upd.notes)}</div>` : ""}
+        <div class="small">${t("upd.note")} ${t("upd.signed")}</div>
+        <div><button class="primary" id="btnUpdGo">${t("upd.install")}</button></div></div>`;
+      $("btnUpdGo").onclick = installUpdate;
+      break;
+    case "downloading": {
+      const pct = upd.total ? Math.min(100, Math.round((upd.got / upd.total) * 100)) : null;
+      box.innerHTML = `<div class="upd new"><div>${t("upd.downloading", { p: pct != null ? pct + "%" : fmtBytes(upd.got) })}</div>
+        <div class="bar"><i style="width:${pct ?? 30}%"></i></div></div>`;
+      break;
+    }
+    case "installing": box.innerHTML = `<div class="upd new">${t("upd.installing")}</div>`; break;
+    default: box.innerHTML = "";
+  }
+}
+
+async function checkUpdate() {
+  upd = { s: "checking" }; renderUpdate();
+  try {
+    const r = await invoke<{ available: boolean; version?: string; notes?: string | null }>("check_update");
+    upd = r.available ? { s: "available", version: r.version!, notes: r.notes } : { s: "latest" };
+  } catch (e) {
+    upd = { s: "error", msg: String(e) };
+  }
+  renderUpdate();
+}
+
+async function installUpdate() {
+  if (upd.s !== "available") return;
+  upd = { s: "downloading", version: upd.version, got: 0, total: null }; renderUpdate();
+  try {
+    await invoke("install_update");
+  } catch (e) {
+    upd = { s: "error", msg: String(e) }; renderUpdate();
+  }
+}
+
 async function renderSettings() {
   if (!snap) return;
   const s = snap.settings;
@@ -658,7 +745,7 @@ async function renderSettings() {
   <div class="card"><h3>${t("set.app")}</h3>
     ${opt("set.lang", "set.langHint", seg("lang", s.lang === "en" ? "en" : "fa", [["fa", "فارسی"], ["en", "English"]]))}
     <div class="opt opt-col"><div class="txt"><div>${t("set.theme")}</div><div>${t("set.themeHint")}</div></div>
-      <div class="themes">${THEMES.map(([id, label, bg, ac]) => `<button data-theme="${id}" class="${(s.theme ?? "dark") === id ? "on" : ""}" aria-pressed="${(s.theme ?? "dark") === id}"><i style="background:${bg}"><b style="background:${ac}"></b></i>${t(label)}</button>`).join("")}</div></div>
+      <div class="themes">${THEMES.map(([id, label, bg, ac]) => `<button data-theme="${id}" class="${(s.theme ?? "graphite") === id ? "on" : ""}" aria-pressed="${(s.theme ?? "graphite") === id}"><i style="background:${bg}"><b style="background:${ac}"></b></i>${t(label)}</button>`).join("")}</div></div>
     ${opt("set.autostart", "set.autostartHint", sw("optAutostart", autostartOn))}
     ${opt("set.autoConnect", "set.autoConnectHint", sw("optAuto", s.auto_connect))}
     ${opt("set.port", "set.portHint", `<input type="number" id="optPort" min="1024" max="65535" value="${s.mixed_port}" />`)}
@@ -666,7 +753,13 @@ async function renderSettings() {
   </div>
   <div class="card"><h3>${t("set.about")}</h3>
     <div class="muted">${t("set.aboutText")}</div>
+    <div class="opt"><div class="txt"><div>${t("upd.version")}</div><div dir="ltr" class="ver" id="appVer">${esc(appVersion)}</div></div>
+      <button class="primary" id="btnUpd">${t("upd.check")}</button></div>
+    <div id="updBox"></div>
   </div>`;
+  $("btnUpd").onclick = checkUpdate;
+  if (!appVersion) getVersion().then((v) => { appVersion = v; const el = document.getElementById("appVer"); if (el) el.textContent = v; }).catch(() => {});
+  renderUpdate();
   ($("optDns") as HTMLSelectElement).value = s.remote_dns;
   const save = (patch: Partial<Settings>) => call("save_settings", { settings: { ...snap!.settings, ...patch } });
   document.querySelectorAll<HTMLButtonElement>(".seg button[data-mode]").forEach((b) => (b.onclick = () => save({ mode: b.dataset.mode as Settings["mode"] })));
@@ -709,15 +802,16 @@ $("btnClearLogs").onclick = () => { logLines = []; renderLogs(); };
 // ---------- wiring ----------
 let lastSettingsJson = "";
 // ---------- language and theme ----------
-type ThemeName = "dark" | "light" | "midnight" | "emerald" | "nebula";
+type ThemeName = "graphite" | "aurora" | "sunset" | "ocean" | "neon" | "cloud";
 /** Theme picker entries: id, label key, background and accent swatches. */
 const THEMES: [ThemeName | "system", Key, string, string][] = [
-  ["dark", "theme.dark", "#0c0b09", "#f5c842"],
-  ["light", "theme.light", "#f6f2e9", "#e0a817"],
-  ["system", "theme.system", "linear-gradient(135deg,#0c0b09 50%,#f6f2e9 50%)", "#f5c842"],
-  ["midnight", "theme.midnight", "#0a0f1c", "#f5c842"],
-  ["emerald", "theme.emerald", "#07120e", "#3ee6a0"],
-  ["nebula", "theme.nebula", "#0e0a1a", "#b78cff"],
+  ["graphite", "theme.graphite", "#0d0f13", "#4d8dff"],
+  ["aurora", "theme.aurora", "#071316", "#2dd4bf"],
+  ["sunset", "theme.sunset", "#121012", "#ff7a59"],
+  ["ocean", "theme.ocean", "#08111f", "#38bdf8"],
+  ["neon", "theme.neon", "#0a0a0a", "#c6f432"],
+  ["cloud", "theme.cloud", "#f3f5f9", "#4f5bff"],
+  ["system", "theme.system", "linear-gradient(135deg,#0d0f13 50%,#f3f5f9 50%)", "#4d8dff"],
 ];
 /** Asked once, on first launch. English is the default and listed first. */
 let langAsked = false;
@@ -747,7 +841,7 @@ let lookKey = "";
 function applyLook(st: Settings) {
   const lang: Lang = st.lang === "en" ? "en" : "fa";
   const known = THEMES.some(([id]) => id === st.theme);
-  const theme = st.theme === "system" ? (darkQuery.matches ? "dark" : "light") : known ? st.theme : "dark";
+  const theme = st.theme === "system" ? (darkQuery.matches ? "graphite" : "cloud") : known ? st.theme : "graphite";
   const key = lang + theme;
   if (key === lookKey) return;
   const langChanged = !lookKey.startsWith(lang);
@@ -784,6 +878,19 @@ async function init() {
   }
   drawLand();
   await listen<Snapshot>("snapshot", (e) => apply(e.payload));
+  await listen<{ delay: number | null }>("live_delay", (e) => {
+    liveDelay = e.payload.delay;
+    renderQuality();
+  });
+  await listen<{ got?: number; total?: number | null; installing?: boolean }>("update_progress", (e) => {
+    if (e.payload.installing) upd = { s: "installing" };
+    else if (upd.s === "downloading") upd = { ...upd, got: e.payload.got ?? 0, total: e.payload.total ?? null };
+    renderUpdate();
+  });
+  await listen<Quality>("quality", (e) => {
+    quality = e.payload;
+    renderQuality();
+  });
   await listen<typeof stats>("stats", (e) => {
     stats = e.payload;
     if (snap?.phase === "on") {

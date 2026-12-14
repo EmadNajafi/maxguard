@@ -207,6 +207,143 @@ pub async fn delay(client: &reqwest::Client, port: u16, secret: &str, tag: &str)
     v["delay"].as_u64().filter(|d| *d > 0).map(|d| d as u32)
 }
 
+/// Real round-trip time: one small request at a time over a connection that
+/// stays open through the local proxy, so connection setup isn't in the
+/// number — what games and calls feel. Unlike `delay`, which dials anew.
+pub struct RttProbe {
+    port: u16,
+    conn: Option<tokio::net::TcpStream>,
+}
+
+const RTT_HOST: &str = "www.gstatic.com";
+
+impl RttProbe {
+    /// `port`: the local mixed (HTTP/SOCKS) inbound.
+    pub fn new(port: u16) -> Self {
+        Self { port, conn: None }
+    }
+
+    /// CONNECT through the proxy, then one untimed request so the server's own
+    /// connection onward is set up too.
+    async fn open(port: u16) -> std::io::Result<tokio::net::TcpStream> {
+        use tokio::io::AsyncWriteExt;
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        s.set_nodelay(true)?;
+        s.write_all(format!("CONNECT {RTT_HOST}:80 HTTP/1.1\r\nHost: {RTT_HOST}:80\r\n\r\n").as_bytes()).await?;
+        let head = read_head(&mut s).await?;
+        if !head.starts_with(b"HTTP/1.1 200") && !head.starts_with(b"HTTP/1.0 200") {
+            return Err(std::io::Error::other("proxy refused"));
+        }
+        Self::request(&mut s).await?;
+        Ok(s)
+    }
+
+    async fn request(s: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        s.write_all(format!("HEAD /generate_204 HTTP/1.1\r\nHost: {RTT_HOST}\r\nConnection: keep-alive\r\n\r\n").as_bytes()).await?;
+        read_head(s).await.map(|_| ())
+    }
+
+    /// One sample in ms; None when it timed out or the connection can't be made.
+    pub async fn sample(&mut self) -> Option<u32> {
+        for attempt in 0..2 {
+            if self.conn.is_none() {
+                self.conn = tokio::time::timeout(Duration::from_secs(8), Self::open(self.port)).await.ok().and_then(Result::ok);
+            }
+            let s = self.conn.as_mut()?;
+            let start = Instant::now();
+            match tokio::time::timeout(Duration::from_secs(3), Self::request(s)).await {
+                Ok(Ok(())) => return Some(start.elapsed().as_millis().max(1) as u32),
+                // The far end closed an idle connection: open a new one and
+                // measure again rather than count it as loss.
+                Ok(Err(_)) if attempt == 0 => self.conn = None,
+                _ => {
+                    self.conn = None;
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Reads an HTTP response head (HEAD and 204 answers carry no body).
+async fn read_head(s: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(buf);
+        }
+        if buf.len() > 32 * 1024 {
+            return Err(std::io::Error::other("response head too long"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod rtt_tests {
+    /// Against a running core: RTT_PORT=<mixed port> … rtt_live -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn rtt_live() {
+        let port: u16 = std::env::var("RTT_PORT").unwrap().parse().unwrap();
+        let mut p = super::RttProbe::new(port);
+        let mut out = vec![];
+        for _ in 0..15 {
+            out.push(p.sample().await);
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        }
+        println!("RTT {out:?}");
+        assert!(out.iter().flatten().count() >= 10);
+    }
+}
+
+/// Delay from up to three samples: a server that fails the first is down;
+/// otherwise the median, so one spike or one lucky sample doesn't decide.
+pub async fn delay_median(client: &reqwest::Client, port: u16, secret: &str, tag: &str) -> Option<u32> {
+    let first = delay(client, port, secret, tag).await?;
+    let mut ok = vec![first];
+    for _ in 0..2 {
+        if let Some(d) = delay(client, port, secret, tag).await {
+            ok.push(d);
+        }
+    }
+    ok.sort_unstable();
+    Some(ok[ok.len() / 2])
+}
+
+/// Connection quality from recent samples (None = failed), oldest first:
+/// (latest ping, jitter = mean change between consecutive pings, loss %).
+pub fn quality(samples: &[Option<u32>]) -> (Option<u32>, Option<u32>, u32) {
+    if samples.is_empty() {
+        return (None, None, 0);
+    }
+    let ok: Vec<u32> = samples.iter().flatten().copied().collect();
+    let loss = ((samples.len() - ok.len()) * 100 / samples.len()) as u32;
+    let jitter = (ok.len() >= 2).then(|| {
+        let sum: u32 = ok.windows(2).map(|w| w[0].abs_diff(w[1])).sum();
+        sum / (ok.len() as u32 - 1)
+    });
+    (samples.last().copied().flatten().or(ok.last().copied()), jitter, loss)
+}
+
+#[cfg(test)]
+mod quality_tests {
+    #[test]
+    fn quality_numbers() {
+        assert_eq!(super::quality(&[]), (None, None, 0));
+        assert_eq!(super::quality(&[Some(300), Some(320), Some(310)]), (Some(310), Some(15), 0));
+        assert_eq!(super::quality(&[Some(300), None, Some(500), None]), (Some(500), Some(200), 50));
+    }
+}
+
 /// Live end-to-end test: a local sing-box server, our client config for each
 /// protocol, and a real HTTP request through the tunnel.
 /// Run with: cargo test --lib live_ -- --ignored --nocapture

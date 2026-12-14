@@ -71,14 +71,35 @@ impl Store {
 
     pub fn load(dir: &Path) -> Store {
         let Ok(bytes) = std::fs::read(Self::path(dir)) else { return Store::default() };
-        match serde_json::from_slice(&bytes) {
-            Ok(s) => s,
+        match serde_json::from_slice::<Store>(&bytes) {
+            Ok(mut s) => {
+                let renamed = s.settings.migrate_theme();
+                if s.fix_duplicate_ids() | renamed {
+                    s.save(dir);
+                }
+                s
+            }
             Err(_) => {
                 // Never silently lose the user's servers: keep the unreadable file.
                 let _ = std::fs::copy(Self::path(dir), dir.join(format!("store.broken-{}.json", now_secs())));
                 Store::default()
             }
         }
+    }
+
+    /// Gives a fresh id to every server whose id another server already has.
+    /// Older versions could do that when a subscription listed the same
+    /// server twice, and sing-box refuses a config with duplicate tags.
+    pub fn fix_duplicate_ids(&mut self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut changed = false;
+        for p in &mut self.profiles {
+            while !seen.insert(p.id.clone()) {
+                p.id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Writes atomically (temp file + rename) so a crash can't corrupt it.
@@ -115,5 +136,33 @@ pub fn parse_userinfo(h: &str, sub: &mut Subscription) {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_themes_map_to_new() {
+        let mut s = Settings::default();
+        for (old, new) in [("dark", "graphite"), ("light", "cloud"), ("midnight", "ocean"), ("emerald", "aurora"), ("nebula", "sunset"), ("system", "system"), ("neon", "neon")] {
+            s.theme = old.into();
+            assert_eq!(s.migrate_theme(), old != new);
+            assert_eq!(s.theme, new);
+        }
+    }
+
+    #[test]
+    fn repairs_duplicate_ids() {
+        let p = |id: &str| -> Profile {
+            serde_json::from_value(serde_json::json!({"id": id, "name": "x", "protocol": "Shadowsocks", "server": "1.2.3.4", "port": 1080, "outbound": null})).unwrap()
+        };
+        let mut s = Store { profiles: vec![p("a"), p("a"), p("b"), p("a")], ..Default::default() };
+        assert!(s.fix_duplicate_ids());
+        let ids: std::collections::HashSet<_> = s.profiles.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!((s.profiles[0].id.as_str(), s.profiles[2].id.as_str()), ("a", "b"));
+        assert!(!s.fix_duplicate_ids());
     }
 }

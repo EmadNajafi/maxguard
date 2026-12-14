@@ -29,7 +29,7 @@ pub struct Settings {
     pub lang: String,
     /// False until the user picks a language on first launch.
     pub lang_chosen: bool,
-    /// "dark", "light" or "system".
+    /// graphite, aurora, sunset, ocean, neon, cloud or "system".
     pub theme: String,
 }
 
@@ -46,8 +46,25 @@ impl Default for Settings {
             core: "auto".into(),
             lang: "en".into(),
             lang_chosen: false,
-            theme: "dark".into(),
+            theme: "graphite".into(),
         }
+    }
+}
+
+impl Settings {
+    /// Themes before 1.2 (dark, light, midnight, emerald, nebula) become the
+    /// closest new palette. True when it changed.
+    pub fn migrate_theme(&mut self) -> bool {
+        let new = match self.theme.as_str() {
+            "dark" => "graphite",
+            "light" => "cloud",
+            "midnight" => "ocean",
+            "emerald" => "aurora",
+            "nebula" => "sunset",
+            _ => return false,
+        };
+        self.theme = new.into();
+        true
     }
 }
 

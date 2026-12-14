@@ -367,10 +367,14 @@ async fn update_sub_inner(app: &AppHandle, sub_id: &str) -> Result<usize, String
         let selected = s.selected.clone();
         s.profiles.retain(|p| p.sub_id.as_deref() != Some(sub_id));
         let mut new_selected = None;
+        // Each old server hands its id on once: a subscription may list the
+        // same server twice, and two servers must never share an id.
+        let mut taken = std::collections::HashSet::new();
         for pl in parsed {
             let mut p = new_profile(pl, Some(sub_id.to_string()));
             // Keep id, measured delay and country of servers that didn't change.
-            if let Some(o) = old.iter().find(|o| same_server(&o.outbound, &o.xray, &p.outbound, &p.xray)) {
+            if let Some(o) = old.iter().find(|o| !taken.contains(&o.id) && same_server(&o.outbound, &o.xray, &p.outbound, &p.xray)) {
+                taken.insert(o.id.clone());
                 p.id = o.id.clone();
                 p.delay = o.delay;
                 if o.country_src.as_deref() == Some("exit") || p.country.is_none() {
@@ -842,7 +846,8 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     *st.engine.lock().unwrap() = Some(if via_xray { "Xray" } else { "sing-box" }.into());
     set_phase(&app, Phase::On, None);
 
-    spawn_stats(app.clone(), run_id, clash_port, secret);
+    spawn_stats(app.clone(), run_id, clash_port, secret.clone());
+    spawn_quality(app.clone(), run_id, clash_port, secret, settings.mixed_port);
     spawn_exit_lookup(app.clone(), run_id, profile.id.clone(), settings.mixed_port);
     Ok(())
 }
@@ -874,6 +879,42 @@ fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String) {
                 last = Some((up, down));
                 let _ = app.emit("stats", json!({"up": su, "down": sd, "upTotal": up, "downTotal": down}));
             }
+        }
+    });
+}
+
+/// While connected: real ping every 2 s over a kept-open connection (with
+/// jitter and loss over the last minute), and the new-connection delay every 10 s.
+fn spawn_quality(app: AppHandle, run_id: u64, clash_port: u16, secret: String, mixed_port: u16) {
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut probe = core::RttProbe::new(mixed_port);
+        let mut samples: std::collections::VecDeque<Option<u32>> = std::collections::VecDeque::new();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        loop {
+            let d = probe.sample().await;
+            if app.state::<App>().generation.load(Ordering::SeqCst) != run_id {
+                return;
+            }
+            if samples.len() == 30 {
+                samples.pop_front();
+            }
+            samples.push_back(d);
+            let (ping, jitter, loss) = core::quality(samples.make_contiguous());
+            let _ = app.emit("quality", json!({"ping": ping, "jitter": jitter, "loss": loss, "n": samples.len()}));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    tauri::async_runtime::spawn(async move {
+        let client = core::http();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        loop {
+            let d = core::delay(&client, clash_port, &secret, "proxy").await;
+            if app2.state::<App>().generation.load(Ordering::SeqCst) != run_id {
+                return;
+            }
+            let _ = app2.emit("live_delay", json!({"delay": d}));
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
 }
@@ -926,6 +967,73 @@ fn disconnect(app: AppHandle) {
     emit_snapshot(&app);
 }
 
+// ---------- app updates ----------
+
+/// The update found by `check_update`, kept for `install_update`.
+struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
+
+/// Updater for the GitHub release feed (see tauri.conf.json); `via` = local
+/// proxy port, for when GitHub can't be reached directly. Before the installer
+/// starts, the connection is closed so the system proxy is restored.
+fn updater(app: &AppHandle, via: Option<u16>) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let mut b = app.updater_builder().timeout(Duration::from_secs(60));
+    // Debug builds only: a local feed for testing updates without publishing.
+    #[cfg(debug_assertions)]
+    if let Ok(u) = std::env::var("MAXGUARD_UPDATE_URL") {
+        b = b.endpoints(vec![u.parse().map_err(|e| format!("{e}"))?]).map_err(|e| e.to_string())?;
+    }
+    if let Some(p) = via {
+        b = b.proxy(format!("http://127.0.0.1:{p}").parse().unwrap());
+    }
+    let a = app.clone();
+    b = b.on_before_exit(move || do_disconnect(&a));
+    b.build().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_update(app: AppHandle) -> Result<Value, String> {
+    let current = app.package_info().version.to_string();
+    let st = app.state::<App>();
+    let connected = *st.phase.lock().unwrap() == Phase::On;
+    let port = *st.active_port.lock().unwrap();
+    let mut r = updater(&app, None)?.check().await;
+    if r.is_err() && connected {
+        if let Some(p) = port {
+            r = updater(&app, Some(p))?.check().await;
+        }
+    }
+    let found = r.map_err(|e| tr!("بررسی به‌روزرسانی ممکن نشد: {e}", "Couldn't check for updates: {e}"))?;
+    let out = match &found {
+        Some(u) => json!({"current": current, "available": true, "version": u.version, "notes": u.body, "date": u.date.map(|d| d.unix_timestamp())}),
+        None => json!({"current": current, "available": false}),
+    };
+    *app.state::<PendingUpdate>().0.lock().unwrap() = found;
+    Ok(out)
+}
+
+/// Downloads the update found by `check_update` (progress as "update_progress"),
+/// checks its signature, then runs the installer and quits; the installer
+/// opens the app again when it's done.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    let update = app.state::<PendingUpdate>().0.lock().unwrap().take().ok_or_else(|| tr!("اول به‌روزرسانی را بررسی کن", "Check for updates first"))?;
+    let mut got: u64 = 0;
+    let a = app.clone();
+    let bytes = update
+        .download(
+            move |n, total| {
+                got += n as u64;
+                let _ = a.emit("update_progress", json!({"got": got, "total": total}));
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| tr!("دانلود به‌روزرسانی ناموفق بود: {e}", "Downloading the update failed: {e}"))?;
+    let _ = app.emit("update_progress", json!({"installing": true}));
+    update.install(bytes).map_err(|e| tr!("نصب به‌روزرسانی ناموفق بود: {e}", "Installing the update failed: {e}"))
+}
+
 // ---------- delay test ----------
 
 #[tauri::command]
@@ -936,7 +1044,12 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
         let s = st.store.lock().unwrap();
         let mut sb = vec![];
         let mut xr = vec![];
+        let mut seen = std::collections::HashSet::new();
         for p in s.profiles.iter().filter(|p| ids.as_ref().map_or(true, |ids| ids.contains(&p.id))) {
+            // Tags must be unique or the tester core won't start.
+            if !seen.insert(p.id.as_str()) {
+                continue;
+            }
             if uses_xray(p, &s.settings) {
                 xr.push((p.id.clone(), p.xray.clone().unwrap()));
             } else if !p.outbound.is_null() {
@@ -1027,9 +1140,19 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
     }
     let mut results: Vec<(String, i32)> = bad.iter().map(|id| (id.clone(), -2)).collect();
     if !good.is_empty() {
-        let tester = core::spawn(&exe, &path, &run, port, secret.clone(), |_| {})?;
+        let last = Arc::new(Mutex::new(String::new()));
+        let sink = last.clone();
+        let tester = core::spawn(&exe, &path, &run, port, secret.clone(), move |line| {
+            if line.contains("FATAL") || line.contains("ERROR") {
+                *sink.lock().unwrap() = line;
+            }
+        })?;
         let holder = Mutex::new(Some(tester));
-        core::wait_ready(&holder, port, &secret).await?;
+        if let Err(e) = core::wait_ready(&holder, port, &secret).await {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let why = last.lock().unwrap().clone();
+            return Err(if why.is_empty() { e } else { format!("{e}: {why}") });
+        }
         let client = core::http();
         let app2 = app.clone();
         let measured: Vec<(String, i32)> = futures::stream::iter(good.into_iter().map(|(id, _)| {
@@ -1037,7 +1160,7 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
             let secret = secret.clone();
             let app = app2.clone();
             async move {
-                let d = core::delay(&client, port, &secret, &id).await.map(|d| d as i32).unwrap_or(-1);
+                let d = core::delay_median(&client, port, &secret, &id).await.map(|d| d as i32).unwrap_or(-1);
                 let _ = app.emit("delay", json!({"id": id, "delay": d}));
                 (id, d)
             }
@@ -1149,6 +1272,8 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(PendingUpdate(Mutex::new(None)))
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
             let res_dir = app.path().resource_dir()?;
@@ -1222,6 +1347,32 @@ pub fn run() {
             if !minimized {
                 show_main(app.handle());
             }
+            // Debug builds only: connect, then check for and install an update
+            // without clicks (used to test updating in Windows Sandbox).
+            #[cfg(debug_assertions)]
+            if std::env::args().any(|a| a == "--test-update") {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let dir = h.state::<App>().data_dir.clone();
+                    let log = move |m: String| {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("test-update.log")) {
+                            let _ = writeln!(f, "{m}");
+                        }
+                    };
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    log(format!("connect: {:?}", connect(h.clone()).await));
+                    for _ in 0..40 {
+                        if *h.state::<App>().phase.lock().unwrap() == Phase::On {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    log(format!("phase on: {}", *h.state::<App>().phase.lock().unwrap() == Phase::On));
+                    log(format!("check: {:?}", check_update(h.clone()).await));
+                    log(format!("install: {:?}", install_update(h.clone()).await));
+                });
+            }
             let h = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let _ = refresh_home(h.clone()).await;
@@ -1251,6 +1402,8 @@ pub fn run() {
             delete_profile,
             rename_profile,
             update_profile,
+            check_update,
+            install_update,
             set_profile_country,
             select_profile,
             save_settings,
