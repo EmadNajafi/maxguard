@@ -11,3 +11,7 @@ app/.claude/
 app/src-tauri/resources/sing-box.exe
 # Xray binary is downloaded by scripts/fetch-xray.ps1
 app/src-tauri/resources/xray.exe
+
+# country flags, copied from node_modules/flag-icons by app/scripts/copy-flags.mjs
+app/public/flags/
+extension/flags/

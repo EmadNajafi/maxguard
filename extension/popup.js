@@ -96,6 +96,15 @@ function send(cmd, args) {
 
 // ---------- helpers ----------
 
+/** Rectangle flag (flag-icons, copied to flags/ by app/scripts/copy-flags.mjs). */
+function flag(cc, cls = "") {
+  if (!cc || !/^[a-z]{2}$/i.test(cc)) return `<span class="flag none ${cls}" aria-hidden="true"></span>`;
+  return `<img class="flag ${cls}" src="flags/${cc.toLowerCase()}.svg" alt="" draggable="false" />`;
+}
+/** Server name without emoji flags (Windows shows those as two letters). */
+function cleanName(n) {
+  return String(n).replace(/[\u{1F1E6}-\u{1F1FF}]{2}\s*/gu, "").trim() || n;
+}
 function regionName(cc) {
   if (!cc) return "";
   try {
@@ -193,7 +202,7 @@ function mainView() {
   const on = s.phase === "on", wait = s.phase === "connecting";
   let h = "";
   const ip = on ? s.exit : s.home;
-  const where = ip ? `${esc(on ? t("exitIp") : t("yourIp"))}: <b class="ltr">${esc(ip.ip)}</b>${ip.country ? " · " + esc(regionName(ip.country)) : ""}` : "";
+  const where = ip ? `${esc(on ? t("exitIp") : t("yourIp"))}: <b class="ltr">${esc(ip.ip)}</b>${ip.country ? ` · <span class="nf">${flag(ip.country, "inl")}${esc(regionName(ip.country))}</span>` : ""}` : "";
   const since = on && s.connected_at ? ` · <span id="since">${elapsed()}</span>` : "";
   h += `<div class="hero"><div class="ring ${on ? "on" : wait ? "wait" : ""}"><i></i></div>
     <div><div class="st ${on ? "on" : ""}" role="status">${esc(on ? t("connected") : wait ? t("connecting") : t("off"))}</div>
@@ -214,8 +223,8 @@ function mainView() {
 
   const locked = s.phase !== "off";
   h += `<button class="server" id="openServers" type="button" ${locked ? "disabled" : ""}>
-    <span class="cc">${esc(sel?.country || "··")}</span>
-    <span class="nm"><div>${esc(sel ? sel.name : t("noServer"))}</div><small>${esc(locked ? t("switchHint") : sel ? [sel.protocol, delayText(sel.delay)].filter(Boolean).join(" · ") : t("pickServer"))}</small></span>
+    ${flag(sel?.country, "big")}
+    <span class="nm"><div>${esc(sel ? cleanName(sel.name) : t("noServer"))}</div><small>${esc(locked ? t("switchHint") : sel ? [sel.protocol, delayText(sel.delay)].filter(Boolean).join(" · ") : t("pickServer"))}</small></span>
     <span class="chev" aria-hidden="true">${lang === "fa" ? "‹" : "›"}</span></button>`;
 
   if (on || wait) h += `<button class="btn ghost" id="disconnect" type="button">${esc(on ? t("disconnect") : t("cancel"))}</button>`;
@@ -269,7 +278,7 @@ function renderServers(v) {
     if (groups.length > 1) h += `<div class="grp">${esc(groupName(g))} · ${num(items.length)}</div>`;
     for (const x of items) {
       h += `<button type="button" class="it ${x.id === cur ? "sel" : ""}" data-id="${esc(x.id)}" ${s.phase !== "off" ? "disabled" : ""}>
-        <span class="cc">${esc(x.country || "··")}</span><span class="nm">${esc(x.name)}</span>
+        ${flag(x.country)}<span class="nm" title="${esc(regionName(x.country))}">${esc(cleanName(x.name))}</span>
         <span class="d ${delayCls(x.delay)}">${esc(delayText(x.delay))}</span></button>`;
     }
   }

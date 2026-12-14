@@ -92,6 +92,21 @@ function country(code?: string | null): Country | undefined {
   if (!code || !snap) return undefined;
   return snap.countries.find((c) => c.code === code.toUpperCase());
 }
+/** Rectangle flag (flag-icons, copied to /flags by scripts/copy-flags.mjs). */
+function flag(code?: string | null, cls = "") {
+  if (!code || !/^[a-z]{2}$/i.test(code)) return `<span class="flag none ${cls}" aria-hidden="true"></span>`;
+  return `<img class="flag ${cls}" src="/flags/${code.toLowerCase()}.svg" alt="" draggable="false" />`;
+}
+/** Server name without emoji flags (Windows shows those as two letters). */
+function cleanName(name: string) {
+  return name.replace(/[\u{1F1E6}-\u{1F1FF}]{2}\s*/gu, "").trim() || name;
+}
+/** Text with one name in it: the name gets its country's flag in front. */
+function withFlag(text: string, name: string, code?: string | null) {
+  const i = text.indexOf(name);
+  if (i < 0) return esc(text);
+  return esc(text.slice(0, i)) + `<span class="nf">${flag(code, "inl")}${esc(name)}</span>` + esc(text.slice(i + name.length));
+}
 function countryName(code?: string | null) {
   if (!code) return t("country.unknown");
   if (getLang() === "en") return countryNameEn(code);
@@ -172,6 +187,45 @@ function promptModal(title: string, value: string): Promise<string | null> {
     $("mOk").onclick = () => done(input.value.trim() || null);
     $("mCancel").onclick = () => done(null);
     input.onkeydown = (e) => { if (e.key === "Enter") done(input.value.trim() || null); if (e.key === "Escape") done(null); };
+  });
+}
+/** Country picker with flags. Resolves the code, null for "find it
+ *  automatically", or undefined when cancelled. */
+function countryModal(current: string | null): Promise<string | null | undefined> {
+  return new Promise((resolve) => {
+    const m = $("modal");
+    const all = [...(snap?.countries ?? [])].sort((a, b) => countryName(a.code).localeCompare(countryName(b.code), getLang()));
+    m.innerHTML = `<div class="box wide" role="dialog" aria-modal="true" aria-labelledby="mt">
+      <h3 id="mt">${esc(t("country.pick"))}</h3>
+      <input type="search" id="mInput" placeholder="${esc(t("country.search"))}" autocomplete="off" />
+      <div class="clist" id="clist"></div>
+      <div class="actions"><button id="mAuto">${esc(t("country.auto"))}</button><button id="mCancel">${t("btn.dismiss")}</button></div></div>`;
+    m.classList.remove("hidden");
+    const input = $<HTMLInputElement>("mInput");
+    const list = $("clist");
+    const done = (v: string | null | undefined) => { closeModal(); resolve(v); };
+    const draw = () => {
+      const q = input.value.trim().toLowerCase();
+      const hits = all.filter((c) => !q || c.code.toLowerCase() === q || countryName(c.code).toLowerCase().includes(q) || countryNameEn(c.code).toLowerCase().includes(q));
+      // A two-letter code that isn't in the list can still be used.
+      const extra = /^[a-z]{2}$/.test(q) && !hits.some((c) => c.code.toLowerCase() === q) ? [q.toUpperCase()] : [];
+      list.innerHTML = [...hits.map((c) => c.code), ...extra]
+        .map((code) => `<button class="citem ${code === current?.toUpperCase() ? "sel" : ""}" data-code="${code}">${flag(code)}<span>${esc(countryName(code))}</span><small>${code}</small></button>`)
+        .join("") || `<div class="muted">${esc(t("country.none"))}</div>`;
+    };
+    draw();
+    input.focus();
+    input.oninput = draw;
+    input.onkeydown = (e) => {
+      if (e.key === "Escape") done(undefined);
+      if (e.key === "Enter") list.querySelector<HTMLButtonElement>(".citem")?.click();
+    };
+    list.onclick = (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLButtonElement>(".citem");
+      if (b) done(b.dataset.code!);
+    };
+    $("mAuto").onclick = () => done(null);
+    $("mCancel").onclick = () => done(undefined);
   });
 }
 function confirmModal(title: string, text: string, okLabel: string): Promise<boolean> {
@@ -279,11 +333,12 @@ function renderHome() {
     title.classList.add("on");
     const cc = snap.exit?.country ?? sel?.country;
     title.textContent = cc ? t("status.connectedTo", { c: countryName(cc) }) : t("status.connected");
-    sub.textContent = `${sel?.name ?? ""} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? t("mode.tun") : t("mode.proxy")}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`;
+    const nm = sel ? cleanName(sel.name) : "";
+    sub.innerHTML = withFlag(`${nm} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? t("mode.tun") : t("mode.proxy")}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`, nm, sel?.country);
   } else if (phase === "connecting") {
     title.classList.add("wait");
     title.textContent = t("status.connecting");
-    sub.textContent = sel ? t("status.reaching", { n: sel.name }) : "";
+    sub.textContent = sel ? t("status.reaching", { n: cleanName(sel.name) }) : "";
   } else if (snap.error && snap.error !== "need_admin") {
     title.classList.add("err");
     title.textContent = t("status.failed");
@@ -291,7 +346,7 @@ function renderHome() {
     sub.title = snap.error;
   } else {
     title.textContent = t("status.off");
-    sub.textContent = snap.profiles.length ? (sel ? t("status.selected", { n: sel.name }) : t("status.pick")) : t("status.addFirst");
+    sub.innerHTML = snap.profiles.length ? (sel ? withFlag(t("status.selected", { n: cleanName(sel.name) }), cleanName(sel.name), sel.country) : esc(t("status.pick"))) : esc(t("status.addFirst"));
   }
   const btn = $<HTMLButtonElement>("connectBtn");
   btn.className = "connect" + (phase === "on" ? " on" : phase === "connecting" ? " wait" : "");
@@ -306,7 +361,7 @@ function renderHome() {
   }
   const ip = phase === "on" ? snap.exit : snap.home;
   $("ipbox").innerHTML = ip
-    ? `${phase === "on" ? t("ip.exit") : t("ip.yours")}: <b>${esc(ip.ip)}</b>${ip.country ? " · " + esc(countryName(ip.country)) : ""}`
+    ? `${phase === "on" ? t("ip.exit") : t("ip.yours")}: <b>${esc(ip.ip)}</b>${ip.country ? ` · <span class="nf">${flag(ip.country, "inl")}${esc(countryName(ip.country))}</span>` : ""}`
     : phase === "on" ? t("ip.checking") : "";
   renderChips();
   renderMap();
@@ -323,8 +378,8 @@ function renderChips() {
   if (filterCountry) html += `<button class="chip filter" id="chipAll">${esc(countryName(filterCountry))} ✕</button>`;
   for (const p of list.slice(0, 40)) {
     const d = fmtDelay(p.delay);
-    html += `<button class="chip ${p.id === snap.selected ? "sel" : ""}" data-id="${esc(p.id)}" title="${esc(p.name)}">
-      <span class="cc">${esc(p.country ?? "?")}</span><span class="nm">${esc(p.name)}</span><span class="d ${d.c}">${d.t}</span></button>`;
+    html += `<button class="chip ${p.id === snap.selected ? "sel" : ""}" data-id="${esc(p.id)}" title="${esc(cleanName(p.name))} · ${esc(countryName(p.country))}">
+      ${flag(p.country)}<span class="nm">${esc(cleanName(p.name))}</span><span class="d ${d.c}">${d.t}</span></button>`;
   }
   wrap.innerHTML = html;
   wrap.querySelectorAll<HTMLButtonElement>(".chip[data-id]").forEach((b) => (b.onclick = () => pickServer(b.dataset.id)));
@@ -360,8 +415,8 @@ function renderServers() {
   const row = (p: Profile) => {
     const d = fmtDelay(p.delay);
     return `<div class="row ${p.id === snap!.selected ? "sel" : ""}" data-id="${esc(p.id)}">
-      <span class="cc" title="${esc(countryName(p.country))}">${esc(p.country ?? "?")}</span>
-      <div class="nm"><div>${esc(p.name)}</div><div class="proto">${esc(p.protocol)}${p.outbound === null ? " · Xray" : ""}${p.udpgw ? " · UDPGW " + p.udpgw : ""} · ${esc(p.server)}:${p.port}</div></div>
+      <span class="cc" title="${esc(countryName(p.country))}">${flag(p.country)}</span>
+      <div class="nm"><div>${esc(cleanName(p.name))}</div><div class="proto">${esc(p.protocol)}${p.outbound === null ? " · Xray" : ""}${p.udpgw ? " · UDPGW " + p.udpgw : ""} · ${esc(p.server)}:${p.port}</div></div>
       <span class="delay ${d.c}">${d.t}</span>
       <button class="iconbtn" data-act="test" data-id="${esc(p.id)}">${t("row.test")}</button>
       <button class="iconbtn" data-act="country" data-id="${esc(p.id)}">${t("row.country")}</button>
@@ -401,8 +456,8 @@ $("serverList").addEventListener("click", async (e) => {
     if (btn.dataset.act === "edit" && p) editProfile(p);
     if (btn.dataset.act === "test") { btn.textContent = "…"; await call("test_delays", { ids: [id] }); }
     if (btn.dataset.act === "country" && p) {
-      const v = await promptModal(t("country.prompt"), p.country ?? "");
-      call("set_profile_country", { id, country: v ? v.toUpperCase().slice(0, 2) : null });
+      const v = await countryModal(p.country ?? null);
+      if (v !== undefined) call("set_profile_country", { id, country: v });
     }
     return;
   }
