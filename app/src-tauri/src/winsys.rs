@@ -144,3 +144,31 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::*;
+
+/// Android and other systems: no Windows proxy or administrator rights.
+#[cfg(not(windows))]
+mod other {
+    /// Windows kills the cores with the app through a job object; Android
+    /// kills the app's whole process group itself.
+    pub struct Job;
+    impl Job {
+        pub fn new() -> Option<Job> {
+            None
+        }
+        pub fn assign(&self, _child: &std::process::Child) -> bool {
+            false
+        }
+    }
+    pub fn set_system_proxy(_port: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+    pub fn restore_system_proxy() {}
+    pub fn is_elevated() -> bool {
+        true
+    }
+    pub fn relaunch_elevated(_args: &str) -> bool {
+        false
+    }
+}
+#[cfg(not(windows))]
+pub use other::*;

@@ -1,6 +1,9 @@
 #[macro_use]
 mod i18n;
 mod udpgw;
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(desktop)]
 mod bridge;
 mod config;
 mod core;
@@ -20,7 +23,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{now_secs, Profile, Store, Subscription};
+#[cfg(desktop)]
 use tauri::menu::{Menu, MenuItem};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
@@ -67,6 +72,7 @@ pub struct App {
     generation: AtomicU64,
     geodb: geo::GeoDb,
     /// Tray menu items: connect/disconnect, show, quit.
+    #[cfg(desktop)]
     tray_items: Mutex<Vec<MenuItem<tauri::Wry>>>,
     /// Latest live numbers while connected (ping, jitter, loss, speed), for
     /// the browser extension.
@@ -92,9 +98,15 @@ struct Snapshot {
 
 impl App {
     fn singbox(&self) -> PathBuf {
+        #[cfg(target_os = "android")]
+        return android::singbox();
+        #[cfg(not(target_os = "android"))]
         self.res_dir.join("resources").join("sing-box.exe")
     }
     fn xray_exe(&self) -> PathBuf {
+        #[cfg(target_os = "android")]
+        return android::xray();
+        #[cfg(not(target_os = "android"))]
         self.res_dir.join("resources").join(config::XRAY_EXE)
     }
     fn run_dir(&self) -> PathBuf {
@@ -140,12 +152,17 @@ fn emit_snapshot(app: &AppHandle) {
     let st = app.state::<App>();
     let _ = app.emit("snapshot", st.snapshot());
     let on = *st.phase.lock().unwrap() != Phase::Off;
-    let items = st.tray_items.lock().unwrap();
-    if let [toggle, show, quit] = items.as_slice() {
-        let _ = toggle.set_text(if on { tr!("قطع اتصال", "Disconnect") } else { tr!("اتصال", "Connect") });
-        let _ = show.set_text(tr!("نمایش برنامه", "Show MaxGuard"));
-        let _ = quit.set_text(tr!("خروج", "Quit"));
+    #[cfg(desktop)]
+    {
+        let items = st.tray_items.lock().unwrap();
+        if let [toggle, show, quit] = items.as_slice() {
+            let _ = toggle.set_text(if on { tr!("قطع اتصال", "Disconnect") } else { tr!("اتصال", "Connect") });
+            let _ = show.set_text(tr!("نمایش برنامه", "Show MaxGuard"));
+            let _ = quit.set_text(tr!("خروج", "Quit"));
+        }
     }
+    #[cfg(mobile)]
+    let _ = on;
 }
 
 fn set_phase(app: &AppHandle, phase: Phase, error: Option<String>) {
@@ -158,7 +175,7 @@ fn set_phase(app: &AppHandle, phase: Phase, error: Option<String>) {
 // ---------- IP lookups ----------
 
 async fn lookup_ip(proxy_port: Option<u16>) -> Option<IpInfo> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(8)).user_agent("curl/8.0");
+    let mut b = core::client_builder().timeout(Duration::from_secs(8)).user_agent("curl/8.0");
     b = match proxy_port {
         Some(p) => b.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).ok()?),
         None => b.no_proxy(),
@@ -320,7 +337,7 @@ async fn fetch_sub(url: &str, proxy_port: Option<u16>) -> Result<(String, Option
 }
 
 async fn fetch_sub_as(url: &str, proxy_port: Option<u16>, ua: &str) -> Result<(String, Option<String>), String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent(ua);
+    let mut b = core::client_builder().timeout(Duration::from_secs(20)).user_agent(ua);
     b = match proxy_port {
         Some(p) => b.proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{p}")).map_err(|e| e.to_string())?),
         None => b.no_proxy(),
@@ -703,6 +720,8 @@ fn do_disconnect(app: &AppHandle) {
     st.udpgw.lock().unwrap().take();
     *st.engine.lock().unwrap() = None;
     winsys::restore_system_proxy();
+    #[cfg(target_os = "android")]
+    android::stop(app);
     *st.connected_id.lock().unwrap() = None;
     *st.connected_at.lock().unwrap() = None;
     *st.exit.lock().unwrap() = None;
@@ -727,6 +746,25 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         return Err(e);
     }
     let mut settings = settings;
+    #[cfg(target_os = "android")]
+    {
+        // The phone's VPN (Kotlin) feeds sing-box's local port: sing-box
+        // itself runs as a plain proxy there.
+        settings.mode = Mode::Proxy;
+        settings.allow_lan = false;
+        match android::prepare(&app).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let e = tr!("اجازهٔ VPN داده نشد", "VPN permission was not given");
+                set_phase(&app, Phase::Off, Some(e.clone()));
+                return Err(e);
+            }
+            Err(e) => {
+                set_phase(&app, Phase::Off, Some(e.clone()));
+                return Err(e);
+            }
+        }
+    }
     if core::port_in_use(settings.mixed_port) {
         // Another app (often another VPN client) holds the port: use a free one for this session.
         let p = core::free_port();
@@ -808,7 +846,10 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         }
         None => None,
     };
-    let cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray, udpgw_ports);
+    #[allow(unused_mut)]
+    let mut cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray, udpgw_ports);
+    #[cfg(target_os = "android")]
+    config::for_android(&mut cfg, &android::local_dns(&app));
     let cfg_path = run.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
 
@@ -844,6 +885,15 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     if st.generation.load(Ordering::SeqCst) != run_id {
         return Ok(());
     }
+    #[cfg(target_os = "android")]
+    {
+        let name = profile.name.clone();
+        if let Err(e) = android::start(&app, settings.mixed_port, "MaxGuard", &tr!("متصل به {name}", "Connected to {name}"), &tr!("قطع اتصال", "Disconnect")) {
+            return fail(&app, tr!("VPN اندروید راه نیفتاد: {e}", "Android VPN didn't start: {e}"));
+        }
+        spawn_vpn_watch(app.clone(), run_id);
+    }
+    #[cfg(not(target_os = "android"))]
     if settings.mode == Mode::Proxy && !settings.browser_only {
         if let Err(e) = winsys::set_system_proxy(settings.mixed_port) {
             st.push_log(tr!("تنظیم پراکسی سیستم ناموفق بود: {e}", "Setting the system proxy failed: {e}"));
@@ -858,6 +908,26 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     spawn_quality(app.clone(), run_id, clash_port, secret, settings.mixed_port);
     spawn_exit_lookup(app.clone(), run_id, profile.id.clone(), settings.mixed_port);
     Ok(())
+}
+
+/// Android: notices when the VPN was stopped outside the app (notification,
+/// system settings, another VPN app) and disconnects the cores too.
+#[cfg(target_os = "android")]
+fn spawn_vpn_watch(app: AppHandle, run_id: u64) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if app.state::<App>().generation.load(Ordering::SeqCst) != run_id {
+                return;
+            }
+            if !android::running(&app) {
+                do_disconnect(&app);
+                set_phase(&app, Phase::Off, None);
+                emit_snapshot(&app);
+                return;
+            }
+        }
+    });
 }
 
 fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String) {
@@ -987,72 +1057,34 @@ fn disconnect(app: AppHandle) {
     emit_snapshot(&app);
 }
 
+/// Android: colors the phone's status and navigation bars like the theme.
+#[tauri::command]
+fn set_bar_color(app: AppHandle, color: String, light: bool) {
+    #[cfg(target_os = "android")]
+    android::set_bar_color(&app, &color, light);
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, color, light);
+}
+
 // ---------- app updates ----------
-
-/// The update found by `check_update`, kept for `install_update`.
-struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
-
-/// Updater for the GitHub release feed (see tauri.conf.json); `via` = local
-/// proxy port, for when GitHub can't be reached directly. Before the installer
-/// starts, the connection is closed so the system proxy is restored.
-fn updater(app: &AppHandle, via: Option<u16>) -> Result<tauri_plugin_updater::Updater, String> {
-    use tauri_plugin_updater::UpdaterExt;
-    let mut b = app.updater_builder().timeout(Duration::from_secs(60));
-    // Debug builds only: a local feed for testing updates without publishing.
-    #[cfg(debug_assertions)]
-    if let Ok(u) = std::env::var("MAXGUARD_UPDATE_URL") {
-        b = b.endpoints(vec![u.parse().map_err(|e| format!("{e}"))?]).map_err(|e| e.to_string())?;
+// Desktop: signed in-app updates (updates.rs). Android installs new APKs from
+// the releases page instead.
+#[cfg(desktop)]
+mod updates;
+#[cfg(mobile)]
+mod updates {
+    use tauri::AppHandle;
+    #[tauri::command]
+    pub async fn check_update(app: AppHandle) -> Result<serde_json::Value, String> {
+        Ok(serde_json::json!({"current": app.package_info().version.to_string(), "available": false, "mobile": true}))
     }
-    if let Some(p) = via {
-        b = b.proxy(format!("http://127.0.0.1:{p}").parse().unwrap());
+    #[tauri::command]
+    pub async fn install_update() -> Result<(), String> {
+        Err("not available".into())
     }
-    let a = app.clone();
-    b = b.on_before_exit(move || do_disconnect(&a));
-    b.build().map_err(|e| e.to_string())
 }
-
-#[tauri::command]
-async fn check_update(app: AppHandle) -> Result<Value, String> {
-    let current = app.package_info().version.to_string();
-    let st = app.state::<App>();
-    let connected = *st.phase.lock().unwrap() == Phase::On;
-    let port = *st.active_port.lock().unwrap();
-    let mut r = updater(&app, None)?.check().await;
-    if r.is_err() && connected {
-        if let Some(p) = port {
-            r = updater(&app, Some(p))?.check().await;
-        }
-    }
-    let found = r.map_err(|e| tr!("بررسی به‌روزرسانی ممکن نشد: {e}", "Couldn't check for updates: {e}"))?;
-    let out = match &found {
-        Some(u) => json!({"current": current, "available": true, "version": u.version, "notes": u.body, "date": u.date.map(|d| d.unix_timestamp())}),
-        None => json!({"current": current, "available": false}),
-    };
-    *app.state::<PendingUpdate>().0.lock().unwrap() = found;
-    Ok(out)
-}
-
-/// Downloads the update found by `check_update` (progress as "update_progress"),
-/// checks its signature, then runs the installer and quits; the installer
-/// opens the app again when it's done.
-#[tauri::command]
-async fn install_update(app: AppHandle) -> Result<(), String> {
-    let update = app.state::<PendingUpdate>().0.lock().unwrap().take().ok_or_else(|| tr!("اول به‌روزرسانی را بررسی کن", "Check for updates first"))?;
-    let mut got: u64 = 0;
-    let a = app.clone();
-    let bytes = update
-        .download(
-            move |n, total| {
-                got += n as u64;
-                let _ = a.emit("update_progress", json!({"got": got, "total": total}));
-            },
-            || {},
-        )
-        .await
-        .map_err(|e| tr!("دانلود به‌روزرسانی ناموفق بود: {e}", "Downloading the update failed: {e}"))?;
-    let _ = app.emit("update_progress", json!({"installing": true}));
-    update.install(bytes).map_err(|e| tr!("نصب به‌روزرسانی ناموفق بود: {e}", "Installing the update failed: {e}"))
-}
+#[cfg(desktop)]
+use updates::PendingUpdate;
 
 // ---------- delay test ----------
 
@@ -1141,7 +1173,15 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
 
     // Drop outbounds sing-box rejects so one bad config doesn't break the rest.
     let mut good = targets.clone();
-    let write = |list: &[(String, Value)]| std::fs::write(&path, serde_json::to_vec(&config::build_tester(list, port, &secret)).unwrap());
+    #[cfg(target_os = "android")]
+    let dns = android::local_dns(&app);
+    let write = |list: &[(String, Value)]| {
+        #[allow(unused_mut)]
+        let mut c = config::build_tester(list, port, &secret);
+        #[cfg(target_os = "android")]
+        config::for_android(&mut c, &dns);
+        std::fs::write(&path, serde_json::to_vec(&c).unwrap())
+    };
     write(&good).map_err(|e| e.to_string())?;
     if core::check(&exe, &path, &run).is_err() {
         good.clear();
@@ -1236,9 +1276,10 @@ async fn refresh_home(app: AppHandle) -> Option<IpInfo> {
 
 // ---------- app ----------
 
-// ---------- browser extension ----------
+// ---------- browser extension (desktop) ----------
 
 /// What the extension sees: no server addresses, keys or subscription links.
+#[cfg(desktop)]
 fn ext_state(app: &AppHandle) -> Value {
     let st = app.state::<App>();
     let s = st.store.lock().unwrap();
@@ -1272,6 +1313,7 @@ fn ext_state(app: &AppHandle) -> Value {
 
 /// Requests from the extension. Only these commands exist; long ones start
 /// in the background and the extension follows them through "state".
+#[cfg(desktop)]
 async fn ext_command(app: AppHandle, cmd: String, args: Value) -> Result<Value, String> {
     let off = || *app.state::<App>().phase.lock().unwrap() == Phase::Off;
     match cmd.as_str() {
@@ -1320,9 +1362,14 @@ async fn ext_command(app: AppHandle, cmd: String, args: Value) -> Result<Value, 
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+        #[cfg(desktop)]
+        {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+        #[cfg(mobile)]
+        let _ = w;
     }
 }
 
@@ -1361,11 +1408,14 @@ impl NoWindow for std::process::Command {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(desktop)]
     if bridge::is_host_launch() {
         // Started by a browser for the MaxGuard extension: relay its messages.
         bridge::run_host();
         return;
     }
+    #[cfg(target_os = "android")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     if std::env::args().any(|a| a == "--restore-proxy") {
         // Started from RunOnce after an unclean exit: put the proxy back and quit.
         winsys::restore_system_proxy();
@@ -1374,16 +1424,24 @@ pub fn run() {
     wait_for_parent();
     let minimized = std::env::args().any(|a| a == "--minimized");
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(PendingUpdate(Mutex::new(None)));
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android::plugin());
+    builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(PendingUpdate(Mutex::new(None)))
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
+            #[cfg(not(target_os = "android"))]
             let res_dir = app.path().resource_dir()?;
+            #[cfg(target_os = "android")]
+            let res_dir = android::install_resources(&data_dir);
             let store = Store::load(&data_dir);
             i18n::set_lang(&store.settings.lang);
             winsys::restore_system_proxy();
@@ -1407,9 +1465,13 @@ pub fn run() {
                 logs: Arc::new(Mutex::new(VecDeque::new())),
                 generation: AtomicU64::new(0),
                 geodb,
+                #[cfg(desktop)]
                 tray_items: Mutex::new(vec![]),
                 live: Mutex::new(json!({})),
             });
+            // Desktop: browser extension link and tray icon.
+            #[cfg(desktop)]
+            {
             bridge::register(&app.state::<App>().data_dir);
             {
                 let h = app.handle().clone();
@@ -1459,13 +1521,14 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            }
 
             if !minimized {
                 show_main(app.handle());
             }
             // Debug builds only: connect, then check for and install an update
             // without clicks (used to test updating in Windows Sandbox).
-            #[cfg(debug_assertions)]
+            #[cfg(all(debug_assertions, desktop))]
             if std::env::args().any(|a| a == "--test-update") {
                 let h = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -1485,8 +1548,8 @@ pub fn run() {
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     log(format!("phase on: {}", *h.state::<App>().phase.lock().unwrap() == Phase::On));
-                    log(format!("check: {:?}", check_update(h.clone()).await));
-                    log(format!("install: {:?}", install_update(h.clone()).await));
+                    log(format!("check: {:?}", updates::check_update(h.clone()).await));
+                    log(format!("install: {:?}", updates::install_update(h.clone()).await));
                 });
             }
             let h = app.handle().clone();
@@ -1518,8 +1581,9 @@ pub fn run() {
             delete_profile,
             rename_profile,
             update_profile,
-            check_update,
-            install_update,
+            set_bar_color,
+            updates::check_update,
+            updates::install_update,
             set_profile_country,
             select_profile,
             save_settings,
@@ -1535,6 +1599,7 @@ pub fn run() {
         .run(|app, ev| {
             if let tauri::RunEvent::Exit = ev {
                 do_disconnect(app);
+                #[cfg(desktop)]
                 bridge::stop(&app.state::<App>().data_dir);
             }
         });

@@ -82,6 +82,26 @@ npm run tauri build
 
 نصب تا وقتی در Chrome Web Store نیست: فایل `MaxGuard-extension-*.zip` را از Release باز کن، در `chrome://extensions` «Developer mode» را روشن کن و «Load unpacked» را روی پوشه بزن. کلید `key` در `manifest.json` شناسه را ثابت نگه می‌دارد؛ نسخهٔ Web Store شناسهٔ دیگری می‌گیرد که باید به `EXTENSION_IDS` در `bridge.rs` اضافه شود.
 
+## اندروید
+همان برنامه و همان رابط کاربری، با ظاهر مخصوص گوشی. فعلاً فقط برای گوشی‌های ۶۴ بیتی (arm64)، اندروید ۷ به بالا.
+
+ساختار:
+- `MaxGuardVpnService` (Kotlin، در `gen/android/.../com/maxguard/vpn`) تونل VPN را باز می‌کند و آن را به hev-socks5-tunnel می‌دهد که همهٔ اتصال‌ها را به پورت SOCKS محلی sing-box می‌فرستد. ترافیک خود برنامه (و هسته‌ها) از VPN بیرون است.
+- sing-box و Xray همان برنامه‌های رسمی اندروید هستند که با اسم `libsingbox.so` و `libxray.so` در پوشهٔ کتابخانه‌های برنامه قرار می‌گیرند (اندروید فقط از آن‌جا اجازهٔ اجرا می‌دهد).
+- `app/src-tauri/src/android.rs`: ارتباط Rust با سرویس VPN. چیزهای مخصوص ویندوز (سینی، اکستنشن، به‌روزرسانی خودکار، پراکسی سیستم) در اندروید ساخته نمی‌شوند.
+
+ساخت (نیاز به Android SDK و NDK r28، JDK 17+ و هدف Rust `aarch64-linux-android`):
+
+```powershell
+$env:NDK_HOME = "<مسیر NDK>"
+./scripts/fetch-android-libs.ps1    # sing-box و Xray اندروید (با بررسی SHA256) و ساخت hev-socks5-tunnel
+cd app
+npm install
+npx tauri android build --target aarch64 --apk
+```
+
+برای امضای نسخهٔ نهایی، `MAXGUARD_KEYSTORE` را مسیر یک فایل properties با `storeFile`، `keyAlias` و `password` بگذار. کلید هرگز در گیت قرار نمی‌گیرد و همهٔ نسخه‌ها باید با همان کلید امضا شوند، وگرنه روی نسخهٔ قبلی نصب نمی‌شوند. بدون آن، فقط نسخهٔ دیباگ (`--debug`) نصب‌شدنی است.
+
 ## تست‌ها
 ```powershell
 cd app/src-tauri
@@ -94,6 +114,8 @@ cargo test --lib live_ -- --ignored --nocapture    # اتصال واقعی به 
 ## لوگو
 فایل‌های لوگو در `assets/` با `node scripts/gen-logo.mjs` ساخته می‌شوند و آیکون‌های برنامه با `cd app && npx tauri icon ../assets/maxguard-icon.svg`.
 
+آیکون اندروید دو لایه دارد (`assets/android-icon-bg.svg` و `assets/android-icon-fg.svg`). برای ساختش یک فایل manifest به `tauri icon` بده (`{"default": "<icon.png>", "android_bg": "<bg.svg>", "android_fg": "<fg.svg>", "android_fg_scale": 100}`) و پوشهٔ `android` خروجی را در `app/src-tauri/gen/android/app/src/main/res` کپی کن.
+
 ## به‌روزرسانی از «پل»
 نصب MaxGuard برنامهٔ قدیمی «پل» را خودش حذف می‌کند. سرورها و تنظیمات سر جایشان می‌مانند، چون هر دو از یک پوشهٔ داده استفاده می‌کنند. اگر «اجرا با روشن شدن ویندوز» روشن بود، برای MaxGuard هم روشن می‌ماند.
 
@@ -101,6 +123,7 @@ cargo test --lib live_ -- --ignored --nocapture    # اتصال واقعی به 
 - کد این پروژه: GPL-3.0 (فایل `LICENSE`)
 - sing-box: GPL-3.0
 - Xray-core: MPL-2.0 (فایل `xray-LICENSE.txt` کنار برنامه)
+- hev-socks5-tunnel (فقط اندروید): MIT
 - DB-IP Lite: CC BY 4.0 (db-ip.com)
 - Iran rules از Chocolate4U: GPL-3.0
 - نقشه: Natural Earth (مالکیت عمومی)

@@ -1,4 +1,4 @@
-﻿//! Builds sing-box 1.14 configuration files.
+//! Builds sing-box 1.14 configuration files.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -182,6 +182,27 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
         cfg["dns"]["strategy"] = json!("ipv4_only");
     }
     cfg
+}
+
+/// Android: the core runs as a normal app process whose own traffic is
+/// excluded from the VPN, so it has no interface to detect and no
+/// /etc/resolv.conf. `local_dns` is the phone's current DNS server. Apps'
+/// lookups reach the core through the tunnel and are answered with IPv4 only.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn for_android(cfg: &mut Value, local_dns: &str) {
+    for ob in ["route"] {
+        cfg[ob]["auto_detect_interface"] = json!(false);
+    }
+    if let Some(servers) = cfg["dns"]["servers"].as_array_mut() {
+        for s in servers.iter_mut() {
+            if s["type"] == "local" {
+                *s = json!({"type": "udp", "tag": s["tag"], "server": local_dns});
+            }
+        }
+    }
+    if cfg.get("dns").is_some() && cfg["dns"].get("final").is_some() {
+        cfg["dns"]["strategy"] = json!("ipv4_only");
+    }
 }
 
 /// Config with every profile as an outbound and no inbounds, used to

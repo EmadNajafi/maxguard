@@ -9,6 +9,10 @@ import land from "./land.json";
 import { parseLink, buildLink, PARAM_OPTIONS, PARAM_LABELS, SS_METHODS, type LinkParts } from "./linkedit";
 import { t, setLang, getLang, countryNameEn, type Key, type Lang } from "./i18n";
 
+/** Android build: phone layout, no Windows-only settings. */
+const MOBILE = /Android/i.test(navigator.userAgent);
+if (MOBILE) document.documentElement.classList.add("mobile");
+
 // ---------- types ----------
 type Phase = "off" | "connecting" | "on";
 interface Profile {
@@ -265,6 +269,87 @@ function drawLand() {
   svg.appendChild(layer);
 }
 
+// Map zoom: the visible part of the map (viewBox) and the factor that keeps
+// pins and labels the same size on screen while zoomed in.
+const MAP_W = 1440, MAP_H = 550;
+const mapView = { x: 0, y: 0, w: MAP_W, h: MAP_H };
+let mapK = 1;
+/** Pin and label positions. Zoomed in, pins grow with the map but more
+ * slowly (up to 2.4x at full zoom), so they stay visible without covering
+ * each other; labels grow less so text stays readable. */
+const pinGrow = () => Math.min(2.4, Math.pow(1 / mapK, 0.45));
+const labelGrow = () => Math.min(1.5, Math.pow(1 / mapK, 0.25));
+const at = (x: number, y: number, label = false) =>
+  `transform="translate(${x},${y}) scale(${mapK * (label ? labelGrow() : pinGrow())})"`;
+/** Label distance from its pin, in the label's own (scaled) units. */
+const labelOff = (d: number) => (d * pinGrow()) / labelGrow();
+
+function setMapView(x: number, y: number, w: number) {
+  w = Math.min(MAP_W, Math.max(MAP_W / 8, w));
+  const h = (w * MAP_H) / MAP_W;
+  mapView.w = w; mapView.h = h;
+  mapView.x = Math.min(MAP_W - w, Math.max(0, x));
+  mapView.y = Math.min(MAP_H - h, Math.max(0, y));
+  $("map").setAttribute("viewBox", `${mapView.x} ${mapView.y} ${w} ${h}`);
+  const k = w / MAP_W;
+  if (k !== mapK) { mapK = k; renderMap(); }
+}
+
+/** Pinch or wheel to zoom, drag to move while zoomed, double tap to reset. */
+function mapGestures() {
+  const svg = $("map") as unknown as SVGSVGElement;
+  const pts = new Map<number, { x: number; y: number }>();
+  let moved = 0, lastTap = 0;
+  // Screen point -> map point (viewBox uses "meet": scaled and centered).
+  const toMap = (cx: number, cy: number) => {
+    const r = svg.getBoundingClientRect();
+    const s = Math.min(r.width / mapView.w, r.height / mapView.h);
+    const ox = (r.width - mapView.w * s) / 2, oy = (r.height - mapView.h * s) / 2;
+    return { x: mapView.x + (cx - r.left - ox) / s, y: mapView.y + (cy - r.top - oy) / s, s };
+  };
+  const zoomAt = (factor: number, cx: number, cy: number) => {
+    const p = toMap(cx, cy);
+    const w = Math.min(MAP_W, Math.max(MAP_W / 8, mapView.w / factor));
+    const f = w / mapView.w;
+    setMapView(p.x - (p.x - mapView.x) * f, p.y - (p.y - mapView.y) * f, w);
+  };
+  svg.addEventListener("pointerdown", (e) => {
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pts.size === 1) moved = 0;
+  });
+  svg.addEventListener("pointermove", (e) => {
+    const prev = pts.get(e.pointerId);
+    if (!prev) return;
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      const other = a === prev ? b : a;
+      const d0 = Math.hypot(prev.x - other.x, prev.y - other.y);
+      const d1 = Math.hypot(e.clientX - other.x, e.clientY - other.y);
+      if (d0 > 0) zoomAt(d1 / d0, (e.clientX + other.x) / 2, (e.clientY + other.y) / 2);
+      moved += 20;
+    } else if (pts.size === 1 && mapView.w < MAP_W) {
+      const s = toMap(0, 0).s;
+      setMapView(mapView.x - (e.clientX - prev.x) / s, mapView.y - (e.clientY - prev.y) / s, mapView.w);
+      moved += Math.abs(e.clientX - prev.x) + Math.abs(e.clientY - prev.y);
+    }
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  });
+  const up = (e: PointerEvent) => {
+    pts.delete(e.pointerId);
+    if (e.type === "pointerup" && pts.size === 0 && moved < 8) {
+      const now = Date.now();
+      if (now - lastTap < 300) setMapView(0, 0, MAP_W);
+      lastTap = now;
+    }
+  };
+  svg.addEventListener("pointerup", up);
+  svg.addEventListener("pointercancel", up);
+  svg.addEventListener("pointerleave", up);
+  // A drag or pinch doesn't count as tapping a pin.
+  svg.addEventListener("click", (e) => { if (moved >= 8) { e.stopPropagation(); e.preventDefault(); } }, true);
+  svg.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(e.deltaY < 0 ? 1.25 : 0.8, e.clientX, e.clientY); }, { passive: false });
+}
+
 function renderMap() {
   if (!snap) return;
   const layer = $("mapLayer") as unknown as SVGGElement;
@@ -293,15 +378,15 @@ function renderMap() {
     const isSel = selCountry?.code === code;
     const allDead = list.every((p) => p.delay != null && p.delay < 0);
     const r = isSel ? 11 : list.length > 1 ? 10 : 7.5;
-    html += `<g class="pin ${isSel ? "sel" : ""} ${allDead ? "dead" : ""}" data-cc="${code}" tabindex="0" role="button" aria-label="${esc(countryName(code))}, ${t("map.servers", { n: list.length })}">`;
-    if (isSel && phase === "on") html += `<circle class="ring" cx="${x}" cy="${y}" r="6"></circle>`;
-    html += `<circle class="dot" cx="${x}" cy="${y}" r="${r}"></circle>`;
-    if (list.length > 1) html += `<text class="count" x="${x}" y="${y}">${list.length}</text>`;
+    html += `<g class="pin ${isSel ? "sel" : ""} ${allDead ? "dead" : ""}" ${at(x, y)} data-cc="${code}" tabindex="0" role="button" aria-label="${esc(countryName(code))}, ${t("map.servers", { n: list.length })}">`;
+    if (isSel && phase === "on") html += `<circle class="ring" cx="0" cy="0" r="6"></circle>`;
+    html += `<circle class="dot" cx="0" cy="0" r="${r}"></circle>`;
+    if (list.length > 1) html += `<text class="count" x="0" y="0">${list.length}</text>`;
     html += `<title>${esc(countryName(code))} · ${t("map.servers", { n: list.length })}</title></g>`;
-    if (isSel) html += `<text class="label" x="${x}" y="${y - 18}" text-anchor="middle">${esc(countryName(code))}</text>`;
+    if (isSel) html += `<text class="label" ${at(x, y, true)} y="${-labelOff(18)}" text-anchor="middle">${esc(countryName(code))}</text>`;
   }
-  html += `<circle class="homepin" cx="${home[0]}" cy="${home[1]}" r="7"></circle>`;
-  html += `<text class="homelabel" x="${home[0]}" y="${home[1] + 24}" text-anchor="middle">${t("map.you")}</text>`;
+  html += `<circle class="homepin" ${at(home[0], home[1])} cx="0" cy="0" r="7"></circle>`;
+  html += `<text class="homelabel" ${at(home[0], home[1], true)} y="${labelOff(24)}" text-anchor="middle">${t("map.you")}</text>`;
   layer.innerHTML = html;
   layer.querySelectorAll<SVGGElement>(".pin").forEach((pin) => {
     const pick = () => {
@@ -334,7 +419,7 @@ function renderHome() {
     const cc = snap.exit?.country ?? sel?.country;
     title.textContent = cc ? t("status.connectedTo", { c: countryName(cc) }) : t("status.connected");
     const nm = sel ? cleanName(sel.name) : "";
-    sub.innerHTML = withFlag(`${nm} · ${sel?.protocol ?? ""} · ${snap.settings.mode === "tun" ? t("mode.tun") : t("mode.proxy")}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`, nm, sel?.country);
+    sub.innerHTML = withFlag(`${nm} · ${sel?.protocol ?? ""} · ${MOBILE ? "VPN" : snap.settings.mode === "tun" ? t("mode.tun") : t("mode.proxy")}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`, nm, sel?.country);
   } else if (phase === "connecting") {
     title.classList.add("wait");
     title.textContent = t("status.connecting");
@@ -780,7 +865,7 @@ async function installUpdate() {
 async function renderSettings() {
   if (!snap) return;
   const s = snap.settings;
-  try { autostartOn = await autostartEnabled(); } catch { /* ignore */ }
+  if (!MOBILE) try { autostartOn = await autostartEnabled(); } catch { /* ignore */ }
   const sw = (id: string, on: boolean) => `<label class="switch"><input type="checkbox" id="${id}" ${on ? "checked" : ""} /><span></span></label>`;
   const opt = (title: Key, hint: Key, control: string) =>
     `<div class="opt"><div class="txt"><div>${t(title)}</div><div>${t(hint)}</div></div>${control}</div>`;
@@ -788,10 +873,10 @@ async function renderSettings() {
     `<div class="seg">${items.map(([v, label]) => `<button data-${attr}="${v}" class="${cur === v ? "on" : ""}">${label}</button>`).join("")}</div>`;
   $("settingsBox").innerHTML = `
   <div class="card"><h3>${t("set.connection")}</h3>
-    ${opt("set.mode", "set.modeHint", seg("mode", s.mode, [["proxy", t("mode.proxy")], ["tun", "TUN"]]))}
+    ${MOBILE ? "" : opt("set.mode", "set.modeHint", seg("mode", s.mode, [["proxy", t("mode.proxy")], ["tun", "TUN"]]))}
     ${opt("set.core", "set.coreHint", seg("core", s.core === "xray" ? "xray" : "auto", [["auto", t("set.auto")], ["xray", "Xray"]]))}
-    ${s.mode === "proxy" ? opt("set.browserOnly", "set.browserOnlyHint", sw("optBrowserOnly", !!s.browser_only)) : ""}
-    ${s.mode === "tun" && !snap.elevated ? `<div class="note">${t("set.tunNote")} <button id="btnElevate">${t("admin.restart")}</button></div>` : ""}
+    ${!MOBILE && s.mode === "proxy" ? opt("set.browserOnly", "set.browserOnlyHint", sw("optBrowserOnly", !!s.browser_only)) : ""}
+    ${!MOBILE && s.mode === "tun" && !snap.elevated ? `<div class="note">${t("set.tunNote")} <button id="btnElevate">${t("admin.restart")}</button></div>` : ""}
   </div>
   <div class="card"><h3>${t("set.routing")}</h3>
     ${opt("set.bypass", "set.bypassHint", sw("optBypass", s.bypass_iran))}
@@ -802,18 +887,19 @@ async function renderSettings() {
     ${opt("set.lang", "set.langHint", seg("lang", s.lang === "en" ? "en" : "fa", [["fa", "فارسی"], ["en", "English"]]))}
     <div class="opt opt-col"><div class="txt"><div>${t("set.theme")}</div><div>${t("set.themeHint")}</div></div>
       <div class="themes">${THEMES.map(([id, label, bg, ac]) => `<button data-theme="${id}" class="${(s.theme ?? "graphite") === id ? "on" : ""}" aria-pressed="${(s.theme ?? "graphite") === id}"><i style="background:${bg}"><b style="background:${ac}"></b></i>${t(label)}</button>`).join("")}</div></div>
-    ${opt("set.autostart", "set.autostartHint", sw("optAutostart", autostartOn))}
+    ${MOBILE ? "" : opt("set.autostart", "set.autostartHint", sw("optAutostart", autostartOn))}
     ${opt("set.autoConnect", "set.autoConnectHint", sw("optAuto", s.auto_connect))}
-    ${opt("set.port", "set.portHint", `<input type="number" id="optPort" min="1024" max="65535" value="${s.mixed_port}" />`)}
-    ${opt("set.lan", "set.lanHint", sw("optLan", s.allow_lan))}
+    ${MOBILE ? "" : opt("set.port", "set.portHint", `<input type="number" id="optPort" min="1024" max="65535" value="${s.mixed_port}" />`)}
+    ${MOBILE ? "" : opt("set.lan", "set.lanHint", sw("optLan", s.allow_lan))}
   </div>
   <div class="card"><h3>${t("set.about")}</h3>
     <div class="muted">${t("set.aboutText")}</div>
     <div class="opt"><div class="txt"><div>${t("upd.version")}</div><div dir="ltr" class="ver" id="appVer">${esc(appVersion)}</div></div>
-      <button class="primary" id="btnUpd">${t("upd.check")}</button></div>
-    <div id="updBox"></div>
+      ${MOBILE ? "" : `<button class="primary" id="btnUpd">${t("upd.check")}</button>`}</div>
+    ${MOBILE ? "" : `<div id="updBox"></div>`}
   </div>`;
-  $("btnUpd").onclick = checkUpdate;
+  const ub = document.getElementById("btnUpd");
+  if (ub) ub.onclick = checkUpdate;
   if (!appVersion) getVersion().then((v) => { appVersion = v; const el = document.getElementById("appVer"); if (el) el.textContent = v; }).catch(() => {});
   renderUpdate();
   ($("optDns") as HTMLSelectElement).value = s.remote_dns;
@@ -830,6 +916,7 @@ async function renderSettings() {
   ($("optAuto") as HTMLInputElement).onchange = (e) => save({ auto_connect: (e.target as HTMLInputElement).checked });
   const bo = document.getElementById("optBrowserOnly") as HTMLInputElement | null;
   if (bo) bo.onchange = () => save({ browser_only: bo.checked });
+  if (MOBILE) return;
   ($("optLan") as HTMLInputElement).onchange = (e) => save({ allow_lan: (e.target as HTMLInputElement).checked });
   ($("optPort") as HTMLInputElement).onchange = (e) => {
     const v = Number((e.target as HTMLInputElement).value);
@@ -908,6 +995,11 @@ function applyLook(st: Settings) {
   document.documentElement.lang = lang;
   document.documentElement.dir = lang === "en" ? "ltr" : "rtl";
   document.documentElement.dataset.theme = theme;
+  if (MOBILE) {
+    // Phone status and navigation bars take the theme's background.
+    const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+    invoke("set_bar_color", { color: bg, light: theme === "cloud" }).catch(() => {});
+  }
   document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((el) => (el.textContent = t(el.dataset.i18n as Key)));
   document.querySelectorAll<HTMLElement>("[data-i18n-aria]").forEach((el) => el.setAttribute("aria-label", t(el.dataset.i18nAria as Key)));
   document.querySelectorAll<HTMLTextAreaElement>("[data-i18n-ph]").forEach((el) => (el.placeholder = t(el.dataset.i18nPh as Key)));
@@ -935,6 +1027,7 @@ async function init() {
     (await import("./devmock")).installMock();
   }
   drawLand();
+  mapGestures();
   await listen<Snapshot>("snapshot", (e) => apply(e.payload));
   await listen<{ delay: number | null }>("live_delay", (e) => {
     liveDelay = e.payload.delay;

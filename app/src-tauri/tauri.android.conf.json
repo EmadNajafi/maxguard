@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/sing-box.exe": null,
+      "resources/xray.exe": null,
+      "resources/geoip-ir.srs": null,
+      "resources/geosite-ir.srs": null,
+      "resources/dbip-country-lite.mmdb": null
+    }
+  }
+}

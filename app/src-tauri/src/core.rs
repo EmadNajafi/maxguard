@@ -149,8 +149,28 @@ fn spawn_cmd(mut cmd: Command, clash_port: u16, secret: String, on_line: impl Fn
     Ok(Core { child, _job: job, clash_port, secret })
 }
 
+/// HTTP client builder for the whole app. On Android, certificates are
+/// checked against Mozilla's root list bundled in the app (the system
+/// verifier would need Java-side setup).
+pub fn client_builder() -> reqwest::ClientBuilder {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::Arc;
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        reqwest::Client::builder().tls_backend_preconfigured(cfg)
+    }
+    #[cfg(not(target_os = "android"))]
+    reqwest::Client::builder()
+}
+
 pub fn http() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(12)).build().unwrap()
+    client_builder().no_proxy().timeout(Duration::from_secs(12)).build().unwrap()
 }
 
 /// Waits until the clash API answers, or the process dies.
