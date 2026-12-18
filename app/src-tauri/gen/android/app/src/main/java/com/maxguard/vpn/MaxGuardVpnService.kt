@@ -24,11 +24,33 @@ class MaxGuardVpnService : VpnService() {
         const val ACTION_STOP = "com.maxguard.vpn.STOP"
         private const val CHANNEL = "vpn"
         private const val NOTE_ID = 1
+        private const val ALERT_ID = 2
+        private const val ALERTS = "alerts"
         private const val TAG = "MaxGuardVpn"
 
         @Volatile var running = false
             private set
         @Volatile var lastError: String? = null
+        /** False once the app canceled: a start still on its way must not open the VPN. */
+        @Volatile var wanted = false
+
+        /** A notification of its own, for when the connection is gone. */
+        fun alert(c: Context, title: String, text: String) {
+            val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(NotificationChannel(ALERTS, "MaxGuard", NotificationManager.IMPORTANCE_HIGH))
+            }
+            val open = PendingIntent.getActivity(
+                c, 0, c.packageManager.getLaunchIntentForPackage(c.packageName),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val nb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(c, ALERTS) else @Suppress("DEPRECATION") Notification.Builder(c)
+            nm.notify(
+                ALERT_ID,
+                nb.setContentTitle(title).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert).setContentIntent(open).setAutoCancel(true).build()
+            )
+        }
     }
 
     private var tun: ParcelFileDescriptor? = null
@@ -48,6 +70,8 @@ class MaxGuardVpnService : VpnService() {
         val stopLabel = intent.getStringExtra("stopLabel") ?: "Disconnect"
         showNotification(title, text, stopLabel)
         if (running) stopTunnel()
+        if (!wanted) return stopVpn()
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(ALERT_ID)
         try {
             val b = Builder()
                 .setSession("MaxGuard")
@@ -82,6 +106,7 @@ class MaxGuardVpnService : VpnService() {
             }
             running = true
             lastError = null
+            if (!wanted) stopVpn()
         } catch (e: Exception) {
             Log.e(TAG, "start failed", e)
             lastError = e.message ?: e.toString()

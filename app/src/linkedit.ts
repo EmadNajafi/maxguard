@@ -14,8 +14,11 @@ export interface LinkParts {
 }
 
 const dec = (s: string) => {
-  try { return decodeURIComponent(s.replace(/\+/g, "%20")); } catch { return s; }
+  try { return decodeURIComponent(s); } catch { return s; }
 };
+/** In query values "+" means a space; in passwords and names it is a plus
+ *  sign (the backend's parser does the same). */
+const decQuery = (s: string) => dec(s.replace(/\+/g, "%20"));
 const enc = encodeURIComponent;
 
 function b64decode(s: string): string | null {
@@ -61,7 +64,7 @@ function splitUrl(rest: string) {
   const params: [string, string][] = query
     ? query.split("&").filter(Boolean).map((p) => {
         const i = p.indexOf("=");
-        return i < 0 ? [dec(p), ""] : [dec(p.slice(0, i)), dec(p.slice(i + 1))];
+        return i < 0 ? [dec(p), ""] : [dec(p.slice(0, i)), decQuery(p.slice(i + 1))];
       })
     : [];
   return { user, host, port, params, name };

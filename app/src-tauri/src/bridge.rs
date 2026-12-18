@@ -43,6 +43,10 @@ pub fn is_host_launch() -> bool {
 #[cfg(windows)]
 pub fn register(data_dir: &Path) {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    // Browsers must keep starting the installed app, not a debug build.
+    if cfg!(debug_assertions) {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let manifest = data_dir.join("native-host.json");
     let body = json!({

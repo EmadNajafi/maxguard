@@ -200,8 +200,8 @@ pub async fn wait_ready(core: &std::sync::Mutex<Option<Core>>, port: u16, secret
     }
 }
 
-pub async fn traffic_totals(port: u16, secret: &str) -> Option<(u64, u64)> {
-    let v: Value = http()
+pub async fn traffic_totals(client: &reqwest::Client, port: u16, secret: &str) -> Option<(u64, u64)> {
+    let v: Value = client
         .get(format!("http://127.0.0.1:{port}/connections"))
         .bearer_auth(secret)
         .timeout(Duration::from_secs(2))
@@ -411,6 +411,12 @@ mod live_tests {
         std::fs::write(dir.join("cert.pem"), pem[key_end..].trim()).unwrap();
         let tls = json!({"enabled": true, "certificate_path": dir.join("cert.pem"), "key_path": dir.join("key.pem")});
         let uuid = "0b6a1b54-5b2e-4f0a-9c1e-1f2a3b4c5d6e";
+        // Reality answers with a real site's handshake, so it needs the internet.
+        let out = Command::new(&exe).args(["generate", "reality-keypair"]).output().unwrap();
+        let keys = String::from_utf8_lossy(&out.stdout).to_string();
+        let key = |name: &str| keys.lines().find_map(|l| l.strip_prefix(name)).unwrap().trim().to_string();
+        let (private, public) = (key("PrivateKey:"), key("PublicKey:"));
+        let site = "www.microsoft.com";
         let server = json!({
             "log": {"level": "warn"},
             "inbounds": [
@@ -420,7 +426,9 @@ mod live_tests {
                 {"type": "vmess", "listen": "127.0.0.1", "listen_port": 21004, "users": [{"uuid": uuid, "alterId": 0}]},
                 {"type": "hysteria2", "listen": "127.0.0.1", "listen_port": 21005, "users": [{"password": "pw"}], "tls": tls},
                 {"type": "tuic", "listen": "127.0.0.1", "listen_port": 21006, "users": [{"uuid": uuid, "password": "pw"}], "tls": {"enabled": true, "certificate_path": dir.join("cert.pem"), "key_path": dir.join("key.pem"), "alpn": ["h3"]}},
-                {"type": "vless", "listen": "127.0.0.1", "listen_port": 21007, "users": [{"uuid": uuid}], "transport": {"type": "grpc", "service_name": "svc"}, "tls": tls}
+                {"type": "vless", "listen": "127.0.0.1", "listen_port": 21007, "users": [{"uuid": uuid}], "transport": {"type": "grpc", "service_name": "svc"}, "tls": tls},
+                {"type": "vless", "listen": "127.0.0.1", "listen_port": 21008, "users": [{"uuid": uuid}], "transport": {"type": "ws", "path": "/ws"}, "tls": tls},
+                {"type": "vless", "listen": "127.0.0.1", "listen_port": 21009, "users": [{"uuid": uuid, "flow": "xtls-rprx-vision"}], "tls": {"enabled": true, "server_name": site, "reality": {"enabled": true, "handshake": {"server": site, "server_port": 443}, "private_key": private, "short_id": ["ab12"]}}}
             ],
             "outbounds": [{"type": "direct"}]
         });
@@ -441,16 +449,20 @@ mod live_tests {
             "hy2://pw@127.0.0.1:21005?sni=localhost&insecure=1#hy2".to_string(),
             format!("tuic://{uuid}:pw@127.0.0.1:21006?sni=localhost&alpn=h3&allow_insecure=1#tuic"),
             format!("vless://{uuid}@127.0.0.1:21007?security=tls&sni=localhost&allowInsecure=1&type=grpc&serviceName=svc#vless-grpc"),
+            "trojan://pw@127.0.0.1:21001?sni=localhost&allowInsecure=1&fp=chrome#trojan-chrome".to_string(),
+            format!("vless://{uuid}@127.0.0.1:21008?security=tls&sni=localhost&allowInsecure=1&fp=chrome&type=ws&path=%2Fws#vless-ws-tls"),
+            format!("vless://{uuid}@127.0.0.1:21009?security=reality&sni={site}&fp=chrome&pbk={public}&sid=ab12&flow=xtls-rprx-vision#vless-reality"),
         ];
         let geoip = res().join("geoip-ir.srs");
         let geosite = res().join("geosite-ir.srs");
         let rules = RulePaths { geoip_ir: &geoip, geosite_ir: &geosite };
         let mut failures = vec![];
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        for (i, link) in links.iter().enumerate() {
+        let runs = links.iter().flat_map(|l| [(l, false), (l, true)]);
+        for (i, (link, frag)) in runs.enumerate() {
             let p = parse_link(link).unwrap();
             let mixed = 22000 + i as u16;
-            let s = Settings { mode: Mode::Proxy, mixed_port: mixed, bypass_iran: true, ..Default::default() };
+            let s = Settings { mode: Mode::Proxy, mixed_port: mixed, bypass_iran: true, tls_fragment: frag, ..Default::default() };
             let clash = free_port();
             let mut cfg = build(&p.outbound, &s, &rules, clash, "sec", false, None);
             // Our target is on localhost, which normally goes direct; force it through the proxy.
@@ -467,13 +479,13 @@ mod live_tests {
                     .build()
                     .unwrap();
                 let body = c.get(format!("http://127.0.0.1:{target}/")).send().await.map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
-                let totals = traffic_totals(clash, "sec").await;
+                let totals = traffic_totals(&http(), clash, "sec").await;
                 Ok(format!("{body} totals={totals:?}"))
             });
             match res {
-                Ok(b) if b.starts_with("pol-ok") => eprintln!("PASS {}: {b}", p.name),
-                Ok(b) => failures.push(format!("{}: unexpected body {b}", p.name)),
-                Err(e) => failures.push(format!("{}: {e}", p.name)),
+                Ok(b) if b.starts_with("pol-ok") => eprintln!("PASS {} frag={frag}: {b}", p.name),
+                Ok(b) => failures.push(format!("{} frag={frag}: unexpected body {b}", p.name)),
+                Err(e) => failures.push(format!("{} frag={frag}: {e}", p.name)),
             }
             drop(client);
         }
@@ -532,11 +544,11 @@ mod live_tests {
                     // Delay test path: sing-box tester -> SOCKS -> Xray.
                     let tport = free_port();
                     let tpath = dir.join(format!("t{i}.json"));
-                    std::fs::write(&tpath, serde_json::to_vec_pretty(&crate::config::build_tester(&[("x".into(), crate::xray::socks_outbound(socks))], tport, "sec")).unwrap()).unwrap();
+                    std::fs::write(&tpath, serde_json::to_vec_pretty(&crate::config::build_tester(&[("x".into(), crate::xray::socks_outbound(socks))], false, tport, "sec")).unwrap()).unwrap();
                     let tester = Mutex::new(Some(spawn(&sb, &tpath, &dir, tport, "sec".into(), |_| {}).unwrap()));
                     wait_ready(&tester, tport, "sec").await?;
                     let d = delay(&http(), tport, "sec", "x").await;
-                    Ok(format!("{body} delay={d:?} totals={:?}", traffic_totals(clash, "sec").await))
+                    Ok(format!("{body} delay={d:?} totals={:?}", traffic_totals(&http(), clash, "sec").await))
                 });
                 match res {
                     Ok(b) if b.starts_with("pol-ok") && !b.contains("delay=None") => eprintln!("PASS {} frag={frag}: {b}", p.name),

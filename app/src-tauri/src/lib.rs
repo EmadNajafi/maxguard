@@ -7,6 +7,8 @@ mod android;
 mod bridge;
 mod config;
 mod core;
+#[cfg(any(target_os = "android", test))]
+mod dnsrelay;
 mod geo;
 mod links;
 mod store;
@@ -19,7 +21,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use store::{now_secs, Profile, Store, Subscription};
@@ -69,7 +71,17 @@ pub struct App {
     home: Mutex<Option<IpInfo>>,
     exit: Mutex<Option<IpInfo>>,
     logs: Arc<Mutex<VecDeque<String>>>,
+    /// Number of the current connection; changes when it starts or stops.
     generation: AtomicU64,
+    /// Guards every change of `generation` together with what belongs to the
+    /// connection (cores, phase, system proxy). Never held across an await or
+    /// a call into Android.
+    conn: Mutex<()>,
+    /// Only one connection is being set up at a time: a canceled one finishes
+    /// cleaning up before the next starts.
+    connecting: tokio::sync::Mutex<()>,
+    /// Times the core died shortly after (re)connecting.
+    drops: AtomicU32,
     geodb: geo::GeoDb,
     /// Tray menu items: connect/disconnect, show, quit.
     #[cfg(desktop)]
@@ -163,13 +175,6 @@ fn emit_snapshot(app: &AppHandle) {
     }
     #[cfg(mobile)]
     let _ = on;
-}
-
-fn set_phase(app: &AppHandle, phase: Phase, error: Option<String>) {
-    let st = app.state::<App>();
-    *st.phase.lock().unwrap() = phase;
-    *st.error.lock().unwrap() = error;
-    emit_snapshot(app);
 }
 
 // ---------- IP lookups ----------
@@ -707,10 +712,9 @@ fn restart_as_admin(app: AppHandle) -> Result<(), String> {
 
 // ---------- connect / disconnect ----------
 
-fn do_disconnect(app: &AppHandle) {
-    let st = app.state::<App>();
+/// Ends the current connection's turn and stops its cores. Call with `conn` held.
+fn stop_cores(st: &App) {
     st.generation.fetch_add(1, Ordering::SeqCst);
-    st.active_port.lock().unwrap().take();
     if let Some(mut c) = st.core.lock().unwrap().take() {
         c.kill();
     }
@@ -719,70 +723,185 @@ fn do_disconnect(app: &AppHandle) {
     }
     st.udpgw.lock().unwrap().take();
     *st.engine.lock().unwrap() = None;
-    winsys::restore_system_proxy();
-    #[cfg(target_os = "android")]
-    android::stop(app);
     *st.connected_id.lock().unwrap() = None;
     *st.connected_at.lock().unwrap() = None;
     *st.exit.lock().unwrap() = None;
     *st.live.lock().unwrap() = json!({});
-    *st.phase.lock().unwrap() = Phase::Off;
+}
+
+fn do_disconnect(app: &AppHandle) {
+    disconnect_run(app, None, None);
+}
+
+/// Disconnects; with `only`, just when that connection is still the current
+/// one. False when it wasn't. `error` is what the user is told.
+fn disconnect_run(app: &AppHandle, only: Option<u64>, error: Option<String>) -> bool {
+    let st = app.state::<App>();
+    {
+        let _g = st.conn.lock().unwrap();
+        if only.is_some_and(|id| !st.is_current(id)) {
+            return false;
+        }
+        stop_cores(&st);
+        st.active_port.lock().unwrap().take();
+        winsys::restore_system_proxy();
+        *st.error.lock().unwrap() = error;
+        *st.phase.lock().unwrap() = Phase::Off;
+    }
+    #[cfg(target_os = "android")]
+    android::stop();
+    true
+}
+
+impl App {
+    fn is_current(&self, run_id: u64) -> bool {
+        self.generation.load(Ordering::SeqCst) == run_id
+    }
+
+    /// Claims the right to connect: None when not disconnected.
+    fn begin_run(&self) -> Option<u64> {
+        let _g = self.conn.lock().unwrap();
+        let mut phase = self.phase.lock().unwrap();
+        if *phase != Phase::Off {
+            return None;
+        }
+        *phase = Phase::Connecting;
+        *self.error.lock().unwrap() = None;
+        Some(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// Hands a started process to the connection it was started for. When that
+    /// was canceled meanwhile, the process is stopped and this returns false.
+    fn adopt<T>(&self, run_id: u64, slot: &Mutex<Option<T>>, started: T) -> bool {
+        let _g = self.conn.lock().unwrap();
+        if !self.is_current(run_id) {
+            return false;
+        }
+        *slot.lock().unwrap() = Some(started);
+        true
+    }
+
+    fn log_tail(&self, n: usize) -> String {
+        let tail: Vec<String> = self.logs.lock().unwrap().iter().rev().take(n).cloned().collect();
+        tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+    }
 }
 
 async fn do_connect(app: AppHandle) -> Result<(), String> {
     let st = app.state::<App>();
-    let (profile, settings) = {
+    let Some(run_id) = st.begin_run() else { return Ok(()) };
+    st.drops.store(0, Ordering::SeqCst);
+    match connect_run(app.clone(), run_id, None).await {
+        Err(e) if disconnect_run(&app, Some(run_id), Some(e.clone())) => {
+            st.push_log(e.clone());
+            emit_snapshot(&app);
+            Err(e)
+        }
+        // Connected, or canceled by the user.
+        _ => Ok(()),
+    }
+}
+
+/// The core died while connected: starts it again on the same port. Until it
+/// is back, the system proxy (or the phone's VPN) stays in place, so apps wait
+/// instead of going out directly. In TUN mode the tunnel dies with the core,
+/// and apps are direct for that moment.
+async fn reconnect(app: AppHandle, run_id: u64, port: u16, reason: String) {
+    let st = app.state::<App>();
+    st.push_log(reason.clone());
+    emit_snapshot(&app);
+    let mut last = String::new();
+    if st.drops.fetch_add(1, Ordering::SeqCst) < 3 {
+        for wait in [0u64, 2, 5, 10] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            if !st.is_current(run_id) || vpn_gone(&app, run_id) {
+                return;
+            }
+            st.push_log(tr!("در حال اتصال دوباره…", "Reconnecting…"));
+            match connect_run(app.clone(), run_id, Some(port)).await {
+                Ok(()) => return,
+                Err(e) => last = e,
+            }
+        }
+    }
+    let msg = if last.is_empty() { reason } else { format!("{reason} {last}") };
+    if vpn_gone(&app, run_id) || !disconnect_run(&app, Some(run_id), Some(msg.clone())) {
+        return;
+    }
+    st.push_log(msg.clone());
+    emit_snapshot(&app);
+    // From here on traffic is direct: say so even when the window is hidden.
+    #[cfg(target_os = "android")]
+    android::notify(&tr!("اتصال MaxGuard قطع شد", "MaxGuard disconnected"), &msg);
+    #[cfg(desktop)]
+    show_main(&app);
+}
+
+/// Android: when the user stopped the VPN from the notification or Android's
+/// settings (or another VPN app took over), disconnects and returns true.
+/// Reading this also keeps the DNS relay on the current network's server.
+fn vpn_gone(app: &AppHandle, run_id: u64) -> bool {
+    #[cfg(target_os = "android")]
+    if !android::running() {
+        if disconnect_run(app, Some(run_id), None) {
+            emit_snapshot(app);
+        }
+        return true;
+    }
+    let _ = (app, run_id);
+    false
+}
+
+/// Sets up connection `run_id`. Ok when connected or when it was canceled
+/// meanwhile (nothing it started is left running then); on Err the caller
+/// disconnects. `keep_port`: reconnecting, on the port apps already use.
+async fn connect_run(app: AppHandle, run_id: u64, keep_port: Option<u16>) -> Result<(), String> {
+    let st = app.state::<App>();
+    let (profile, mut settings) = {
         let s = st.store.lock().unwrap();
         (s.selected_profile().cloned(), s.settings.clone())
     };
-    let Some(profile) = profile else {
-        let e = tr!("اول یک سرور اضافه و انتخاب کن", "Add and select a server first");
-        set_phase(&app, Phase::Off, Some(e.clone()));
-        return Err(e);
-    };
+    let profile = profile.ok_or_else(|| tr!("اول یک سرور اضافه و انتخاب کن", "Add and select a server first"))?;
     if settings.mode == Mode::Tun && !winsys::is_elevated() {
-        let e = "need_admin".to_string();
-        set_phase(&app, Phase::Off, Some(e.clone()));
-        return Err(e);
+        return Err("need_admin".into());
     }
-    let mut settings = settings;
+    emit_snapshot(&app);
     #[cfg(target_os = "android")]
     {
         // The phone's VPN (Kotlin) feeds sing-box's local port: sing-box
         // itself runs as a plain proxy there.
         settings.mode = Mode::Proxy;
         settings.allow_lan = false;
-        match android::prepare(&app).await {
-            Ok(true) => {}
-            Ok(false) => {
-                let e = tr!("اجازهٔ VPN داده نشد", "VPN permission was not given");
-                set_phase(&app, Phase::Off, Some(e.clone()));
-                return Err(e);
-            }
-            Err(e) => {
-                set_phase(&app, Phase::Off, Some(e.clone()));
-                return Err(e);
-            }
+        if keep_port.is_none() && !android::prepare(&app).await? {
+            return Err(tr!("اجازهٔ VPN داده نشد", "VPN permission was not given"));
         }
     }
-    if core::port_in_use(settings.mixed_port) {
+    let _turn = st.connecting.lock().await;
+    if !st.is_current(run_id) {
+        return Ok(());
+    }
+    if let Some(p) = keep_port {
+        settings.mixed_port = p;
+        // What a failed attempt before this one left.
+        let _g = st.conn.lock().unwrap();
+        if !st.is_current(run_id) {
+            return Ok(());
+        }
+        st.core.lock().unwrap().take();
+        st.xray_core.lock().unwrap().take();
+        st.udpgw.lock().unwrap().take();
+    } else if core::port_in_use(settings.mixed_port) {
         // Another app (often another VPN client) holds the port: use a free one for this session.
         let p = core::free_port();
         st.push_log(tr!("پورت {} در اختیار برنامه دیگری است؛ از پورت {p} استفاده شد", "Port {} is used by another app; using port {p}", settings.mixed_port));
         settings.mixed_port = p;
     }
-    *st.active_port.lock().unwrap() = Some(settings.mixed_port);
-    let run_id = st.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    set_phase(&app, Phase::Connecting, None);
+    if !st.adopt(run_id, &st.active_port, settings.mixed_port) {
+        return Ok(());
+    }
 
     let run = st.run_dir();
     let via_xray = uses_xray(&profile, &settings);
-    let fail = |app: &AppHandle, msg: String| -> Result<(), String> {
-        app.state::<App>().push_log(msg.clone());
-        do_disconnect(app);
-        set_phase(app, Phase::Off, Some(msg.clone()));
-        Err(msg)
-    };
     let proxy_outbound = if via_xray {
         // Xray carries the protocol behind a local SOCKS port; sing-box stays in
         // front for TUN, routing, DNS and stats.
@@ -793,36 +912,28 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         // Resolved now, while the tunnel is not up yet (see xray::add_hosts).
         let hosts = resolve_names(xray::server_names([xob])).await;
         if !xray::server_names([xob]).is_empty() && hosts.is_empty() {
-            return fail(&app, tr!("آدرس سرور «{}» پیدا نشد (DNS).", "Couldn't resolve the server address “{}” (DNS).", xray::server_address(xob).unwrap_or("")));
+            return Err(tr!("آدرس سرور «{}» پیدا نشد (DNS).", "Couldn't resolve the server address “{}” (DNS).", xray::server_address(xob).unwrap_or("")));
         }
         xray::add_hosts(&mut xcfg, &hosts);
         std::fs::write(&xpath, serde_json::to_vec_pretty(&xcfg).unwrap()).map_err(|e| e.to_string())?;
         if let Err(e) = xray::check(&st.xray_exe(), &xpath) {
-            return fail(&app, tr!("کانفیگ Xray این سرور معتبر نیست: {e}", "This server's Xray config is invalid: {e}"));
+            return Err(tr!("کانفیگ Xray این سرور معتبر نیست: {e}", "This server's Xray config is invalid: {e}"));
         }
         let logs_app = app.clone();
-        let xp = match core::spawn_xray(&st.xray_exe(), &xpath, move |line| {
+        let xp = core::spawn_xray(&st.xray_exe(), &xpath, move |line| {
             let line = format!("[xray] {line}");
             logs_app.state::<App>().push_log(line.clone());
             let _ = logs_app.emit("log", line);
-        }) {
-            Ok(x) => x,
-            Err(e) => return fail(&app, e),
-        };
-        *st.xray_core.lock().unwrap() = Some(xp);
-        if let Err(e) = core::wait_ports(&st.xray_core, &[socks]).await {
-            if st.generation.load(Ordering::SeqCst) != run_id {
-                return Ok(());
-            }
-            let tail: Vec<String> = st.logs.lock().unwrap().iter().rev().take(2).cloned().collect();
-            return fail(&app, format!("{e}. {}", tail.into_iter().rev().collect::<Vec<_>>().join(" | ")));
-        }
-        if st.generation.load(Ordering::SeqCst) != run_id {
+        })?;
+        if !st.adopt(run_id, &st.xray_core, xp) {
             return Ok(());
+        }
+        if let Err(e) = core::wait_ports(&st.xray_core, &[socks]).await {
+            return Err(format!("{e}. {}", st.log_tail(2)));
         }
         xray::socks_outbound(socks)
     } else if profile.outbound.is_null() {
-        return fail(&app, tr!("این سرور فقط با Xray کار می‌کند ولی کانفیگ Xray ندارد", "This server only works with Xray but has no Xray config"));
+        return Err(tr!("این سرور فقط با Xray کار می‌کند ولی کانفیگ Xray ندارد", "This server only works with Xray but has no Xray config"));
     } else {
         profile.outbound.clone()
     };
@@ -834,28 +945,26 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     let udpgw_ports = match profile.udpgw.filter(|_| !via_xray && profile.outbound["type"] == "ssh") {
         Some(gw_port) => {
             let in_port = core::free_port();
-            match udpgw::start(in_port, gw_port).await {
-                Ok(b) => {
-                    let ports = (in_port, b.port);
-                    *st.udpgw.lock().unwrap() = Some(b);
-                    st.push_log(format!("UDPGW: 127.0.0.1:{gw_port}"));
-                    Some(ports)
-                }
-                Err(e) => return fail(&app, format!("UDPGW: {e}")),
+            let b = udpgw::start(in_port, gw_port).await.map_err(|e| format!("UDPGW: {e}"))?;
+            let ports = (in_port, b.port);
+            if !st.adopt(run_id, &st.udpgw, b) {
+                return Ok(());
             }
+            st.push_log(format!("UDPGW: 127.0.0.1:{gw_port}"));
+            Some(ports)
         }
         None => None,
     };
     #[allow(unused_mut)]
     let mut cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray, udpgw_ports);
     #[cfg(target_os = "android")]
-    config::for_android(&mut cfg, &android::local_dns(&app));
+    config::for_android(&mut cfg, android::dns_port().await?);
     let cfg_path = run.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
 
     let exe = st.singbox();
     if let Err(e) = core::check(&exe, &cfg_path, &run) {
-        return fail(&app, tr!("کانفیگ این سرور معتبر نیست: {e}", "This server's config is invalid: {e}"));
+        return Err(tr!("کانفیگ این سرور معتبر نیست: {e}", "This server's config is invalid: {e}"));
     }
 
     let logs_app = app.clone();
@@ -863,51 +972,61 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
         let st = logs_app.state::<App>();
         st.push_log(line.clone());
         let _ = logs_app.emit("log", line);
-    })
-;
-    let core_proc = match core_proc {
-        Ok(c) => c,
-        Err(e) => return fail(&app, e),
-    };
-    *st.core.lock().unwrap() = Some(core_proc);
-
-    if let Err(e) = core::wait_ready(&st.core, clash_port, &secret).await {
-        if st.generation.load(Ordering::SeqCst) != run_id {
-            // The user pressed cancel while connecting.
-            return Ok(());
-        }
-        let tail: Vec<String> = st.logs.lock().unwrap().iter().rev().take(3).cloned().collect();
-        let msg = format!("{e}. {}", tail.into_iter().rev().collect::<Vec<_>>().join(" | "));
-        do_disconnect(&app);
-        set_phase(&app, Phase::Off, Some(msg.clone()));
-        return Err(msg);
-    }
-    if st.generation.load(Ordering::SeqCst) != run_id {
+    })?;
+    if !st.adopt(run_id, &st.core, core_proc) {
         return Ok(());
     }
+    if let Err(e) = core::wait_ready(&st.core, clash_port, &secret).await {
+        return Err(format!("{e}. {}", st.log_tail(3)));
+    }
     #[cfg(target_os = "android")]
-    {
+    if keep_port.is_none() {
+        if !st.is_current(run_id) {
+            return Ok(());
+        }
         let name = profile.name.clone();
-        if let Err(e) = android::start(&app, settings.mixed_port, "MaxGuard", &tr!("متصل به {name}", "Connected to {name}"), &tr!("قطع اتصال", "Disconnect")) {
-            return fail(&app, tr!("VPN اندروید راه نیفتاد: {e}", "Android VPN didn't start: {e}"));
-        }
-        spawn_vpn_watch(app.clone(), run_id);
-    }
-    #[cfg(not(target_os = "android"))]
-    if settings.mode == Mode::Proxy && !settings.browser_only {
-        if let Err(e) = winsys::set_system_proxy(settings.mixed_port) {
-            st.push_log(tr!("تنظیم پراکسی سیستم ناموفق بود: {e}", "Setting the system proxy failed: {e}"));
+        android::start(settings.mixed_port, "MaxGuard", &tr!("متصل به {name}", "Connected to {name}"), &tr!("قطع اتصال", "Disconnect"))
+            .map_err(|e| tr!("VPN اندروید راه نیفتاد: {e}", "Android VPN didn't start: {e}"))?;
+        if !st.is_current(run_id) {
+            // Canceled just before the start: the cancel found nothing to stop.
+            android::stop();
+            return Ok(());
         }
     }
-    *st.connected_id.lock().unwrap() = Some(profile.id.clone());
-    *st.connected_at.lock().unwrap() = Some(now_secs());
-    *st.engine.lock().unwrap() = Some(if via_xray { "Xray" } else { "sing-box" }.into());
-    set_phase(&app, Phase::On, None);
+    {
+        let _g = st.conn.lock().unwrap();
+        if !st.is_current(run_id) {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "android"))]
+        if settings.mode == Mode::Proxy && !settings.browser_only {
+            if let Err(e) = winsys::set_system_proxy(settings.mixed_port) {
+                st.push_log(tr!("تنظیم پراکسی سیستم ناموفق بود: {e}", "Setting the system proxy failed: {e}"));
+            }
+        }
+        *st.connected_id.lock().unwrap() = Some(profile.id.clone());
+        *st.connected_at.lock().unwrap() = Some(now_secs());
+        *st.engine.lock().unwrap() = Some(if via_xray { "Xray" } else { "sing-box" }.into());
+        *st.error.lock().unwrap() = None;
+        *st.phase.lock().unwrap() = Phase::On;
+    }
+    emit_snapshot(&app);
 
-    spawn_stats(app.clone(), run_id, clash_port, secret.clone());
+    #[cfg(target_os = "android")]
+    spawn_vpn_watch(app.clone(), run_id);
+    spawn_stats(app.clone(), run_id, clash_port, secret.clone(), settings.mixed_port);
     spawn_quality(app.clone(), run_id, clash_port, secret, settings.mixed_port);
     spawn_exit_lookup(app.clone(), run_id, profile.id.clone(), settings.mixed_port);
     Ok(())
+}
+
+/// False while the app isn't on the phone's screen: live numbers nobody sees
+/// aren't measured then, to save battery and data. Always true on desktop.
+fn ui_visible() -> bool {
+    #[cfg(target_os = "android")]
+    return android::visible();
+    #[cfg(not(target_os = "android"))]
+    true
 }
 
 /// Android: notices when the VPN was stopped outside the app (notification,
@@ -916,40 +1035,54 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
 fn spawn_vpn_watch(app: AppHandle, run_id: u64) {
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            if app.state::<App>().generation.load(Ordering::SeqCst) != run_id {
+            tokio::time::sleep(Duration::from_secs(if ui_visible() { 2 } else { 5 })).await;
+            if !app.state::<App>().is_current(run_id) {
                 return;
             }
-            if !android::running(&app) {
-                do_disconnect(&app);
-                set_phase(&app, Phase::Off, None);
-                emit_snapshot(&app);
+            if vpn_gone(&app, run_id) {
                 return;
             }
         }
     });
 }
 
-fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String) {
+fn spawn_stats(app: AppHandle, run_id: u64, port: u16, secret: String, mixed_port: u16) {
     tauri::async_runtime::spawn(async move {
+        let client = core::http();
         let mut last: Option<(u64, u64)> = None;
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(if ui_visible() { 1 } else { 5 })).await;
             let st = app.state::<App>();
-            if st.generation.load(Ordering::SeqCst) != run_id {
-                return;
+            let died = {
+                let _g = st.conn.lock().unwrap();
+                if !st.is_current(run_id) {
+                    return;
+                }
+                let alive = st.core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(false);
+                // No Xray process means this connection doesn't use one.
+                let xray_alive = st.xray_core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(true);
+                if alive && xray_alive {
+                    None
+                } else {
+                    let which = if alive { "Xray".to_string() } else { tr!("هسته sing-box", "The sing-box core") };
+                    let reason = tr!("{which} به‌طور غیرمنتظره بسته شد. {}", "{which} closed unexpectedly. {}", st.log_tail(2));
+                    // A connection that held for a minute starts the count anew.
+                    if st.connected_at.lock().unwrap().is_some_and(|t| now_secs().saturating_sub(t) >= 60) {
+                        st.drops.store(0, Ordering::SeqCst);
+                    }
+                    stop_cores(&st);
+                    *st.phase.lock().unwrap() = Phase::Connecting;
+                    Some((st.generation.load(Ordering::SeqCst), reason))
+                }
+            };
+            if let Some((next, reason)) = died {
+                return reconnect(app.clone(), next, mixed_port, reason).await;
             }
-            let alive = st.core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(false);
-            // No Xray process means this connection doesn't use one.
-            let xray_alive = st.xray_core.lock().unwrap().as_mut().map(|c| c.alive()).unwrap_or(true);
-            if !alive || !xray_alive {
-                let tail: Vec<String> = st.logs.lock().unwrap().iter().rev().take(2).cloned().collect();
-                let which = if alive { "Xray".to_string() } else { tr!("هسته sing-box", "The sing-box core") };
-                do_disconnect(&app);
-                set_phase(&app, Phase::Off, Some(tr!("{which} به‌طور غیرمنتظره بسته شد. {}", "{which} closed unexpectedly. {}", tail.join(" | "))));
-                return;
+            if !ui_visible() {
+                last = None;
+                continue;
             }
-            if let Some((up, down)) = core::traffic_totals(port, &secret).await {
+            if let Some((up, down)) = core::traffic_totals(&client, port, &secret).await {
                 let (su, sd) = match last {
                     Some((lu, ld)) => (up.saturating_sub(lu), down.saturating_sub(ld)),
                     None => (0, 0),
@@ -975,8 +1108,15 @@ fn spawn_quality(app: AppHandle, run_id: u64, clash_port: u16, secret: String, m
         let mut samples: std::collections::VecDeque<Option<u32>> = std::collections::VecDeque::new();
         tokio::time::sleep(Duration::from_secs(2)).await;
         loop {
+            if !app.state::<App>().is_current(run_id) {
+                return;
+            }
+            if !ui_visible() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
             let d = probe.sample().await;
-            if app.state::<App>().generation.load(Ordering::SeqCst) != run_id {
+            if !app.state::<App>().is_current(run_id) {
                 return;
             }
             if samples.len() == 30 {
@@ -999,8 +1139,15 @@ fn spawn_quality(app: AppHandle, run_id: u64, clash_port: u16, secret: String, m
         let client = core::http();
         tokio::time::sleep(Duration::from_secs(3)).await;
         loop {
+            if !app2.state::<App>().is_current(run_id) {
+                return;
+            }
+            if !ui_visible() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
             let d = core::delay(&client, clash_port, &secret, "proxy").await;
-            if app2.state::<App>().generation.load(Ordering::SeqCst) != run_id {
+            if !app2.state::<App>().is_current(run_id) {
                 return;
             }
             let _ = app2.emit("live_delay", json!({"delay": d}));
@@ -1020,7 +1167,7 @@ fn spawn_exit_lookup(app: AppHandle, run_id: u64, profile_id: String, port: u16)
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         let st = app.state::<App>();
-        if st.generation.load(Ordering::SeqCst) != run_id {
+        if !st.is_current(run_id) {
             return;
         }
         match info {
@@ -1045,9 +1192,6 @@ fn spawn_exit_lookup(app: AppHandle, run_id: u64, profile_id: String, port: u16)
 
 #[tauri::command]
 async fn connect(app: AppHandle) -> Result<(), String> {
-    if *app.state::<App>().phase.lock().unwrap() != Phase::Off {
-        return Ok(());
-    }
     do_connect(app).await
 }
 
@@ -1088,6 +1232,24 @@ use updates::PendingUpdate;
 
 // ---------- delay test ----------
 
+/// Sorts configs into usable and rejected ones by checking them in groups:
+/// a group that fails is split in half until the bad ones are found. One
+/// check takes about half a second, so this matters for long lists.
+fn split_bad<T: Clone>(items: &[T], ok: &mut impl FnMut(&[T]) -> Result<bool, String>) -> Result<(Vec<T>, Vec<T>), String> {
+    if items.is_empty() || ok(items)? {
+        return Ok((items.to_vec(), vec![]));
+    }
+    if items.len() == 1 {
+        return Ok((vec![], items.to_vec()));
+    }
+    let (a, b) = items.split_at(items.len() / 2);
+    let (mut good, mut bad) = split_bad(a, ok)?;
+    let (more_good, more_bad) = split_bad(b, ok)?;
+    good.extend(more_good);
+    bad.extend(more_bad);
+    Ok((good, bad))
+}
+
 #[tauri::command]
 async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), String> {
     let st = app.state::<App>();
@@ -1115,6 +1277,7 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
     }
     let exe = st.singbox();
     let run = st.run_dir();
+    let fragment = st.store.lock().unwrap().settings.tls_fragment;
     let mut bad: Vec<String> = vec![];
 
     // Xray profiles: one Xray process with a SOCKS port per profile, and
@@ -1123,7 +1286,6 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
     if !xray_targets.is_empty() {
         let xexe = st.xray_exe();
         let xpath = run.join("xray-tester.json");
-        let fragment = st.store.lock().unwrap().settings.tls_fragment;
         let mut used = std::collections::HashSet::new();
         let with_ports: Vec<(String, u16, Value)> = xray_targets
             .into_iter()
@@ -1136,32 +1298,24 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
             })
             .collect();
         let hosts = resolve_names(xray::server_names(with_ports.iter().map(|(_, _, o)| o))).await;
-        let write = |list: &[&(String, u16, Value)]| {
+        let write = |list: &[(String, u16, Value)]| {
             let l: Vec<(u16, Value)> = list.iter().map(|(_, p, o)| (*p, o.clone())).collect();
             let mut cfg = xray::tester_config(&l, fragment);
             xray::add_hosts(&mut cfg, &hosts);
-            std::fs::write(&xpath, serde_json::to_vec(&cfg).unwrap())
+            std::fs::write(&xpath, serde_json::to_vec(&cfg).unwrap()).map_err(|e| e.to_string())
         };
-        let mut good: Vec<&(String, u16, Value)> = with_ports.iter().collect();
-        write(&good).map_err(|e| e.to_string())?;
-        if xray::check(&xexe, &xpath).is_err() {
-            good.clear();
-            for t in &with_ports {
-                write(&[t]).map_err(|e| e.to_string())?;
-                if xray::check(&xexe, &xpath).is_ok() {
-                    good.push(t);
-                } else {
-                    bad.push(t.0.clone());
-                }
-            }
-            write(&good).map_err(|e| e.to_string())?;
-        }
+        let (good, rejected) = split_bad(&with_ports, &mut |l| {
+            write(l)?;
+            Ok(xray::check(&xexe, &xpath).is_ok())
+        })?;
+        bad.extend(rejected.into_iter().map(|t| t.0));
+        write(&good)?;
         if !good.is_empty() {
             let holder = Mutex::new(Some(core::spawn_xray(&xexe, &xpath, |_| {})?));
             let ports: Vec<u16> = good.iter().map(|t| t.1).collect();
             core::wait_ports(&holder, &ports).await?;
             for (id, port, _) in good {
-                targets.push((id.clone(), xray::socks_outbound(*port)));
+                targets.push((id, xray::socks_outbound(port)));
             }
             xray_holder = Some(holder);
         }
@@ -1172,29 +1326,21 @@ async fn test_delays(app: AppHandle, ids: Option<Vec<String>>) -> Result<(), Str
     let path = run.join("tester.json");
 
     // Drop outbounds sing-box rejects so one bad config doesn't break the rest.
-    let mut good = targets.clone();
     #[cfg(target_os = "android")]
-    let dns = android::local_dns(&app);
+    let dns = android::dns_port().await?;
     let write = |list: &[(String, Value)]| {
         #[allow(unused_mut)]
-        let mut c = config::build_tester(list, port, &secret);
+        let mut c = config::build_tester(list, fragment, port, &secret);
         #[cfg(target_os = "android")]
-        config::for_android(&mut c, &dns);
-        std::fs::write(&path, serde_json::to_vec(&c).unwrap())
+        config::for_android(&mut c, dns);
+        std::fs::write(&path, serde_json::to_vec(&c).unwrap()).map_err(|e| e.to_string())
     };
-    write(&good).map_err(|e| e.to_string())?;
-    if core::check(&exe, &path, &run).is_err() {
-        good.clear();
-        for t in &targets {
-            write(std::slice::from_ref(t)).map_err(|e| e.to_string())?;
-            if core::check(&exe, &path, &run).is_ok() {
-                good.push(t.clone());
-            } else {
-                bad.push(t.0.clone());
-            }
-        }
-        write(&good).map_err(|e| e.to_string())?;
-    }
+    let (good, rejected) = split_bad(&targets, &mut |l| {
+        write(l)?;
+        Ok(core::check(&exe, &path, &run).is_ok())
+    })?;
+    bad.extend(rejected.into_iter().map(|t| t.0));
+    write(&good)?;
     for id in &bad {
         let _ = app.emit("delay", json!({"id": id, "delay": -2}));
     }
@@ -1258,6 +1404,10 @@ async fn connect_best(app: AppHandle) -> Result<(), String> {
     };
     let Some(best) = best else { return Err(tr!("هیچ سروری جواب نداد", "No server responded")) };
     let st = app.state::<App>();
+    if *st.phase.lock().unwrap() != Phase::Off {
+        // Connected by hand while the test was running: keep that.
+        return Ok(());
+    }
     st.store.lock().unwrap().selected = Some(best);
     st.save();
     do_connect(app).await
@@ -1282,7 +1432,9 @@ async fn refresh_home(app: AppHandle) -> Option<IpInfo> {
 #[cfg(desktop)]
 fn ext_state(app: &AppHandle) -> Value {
     let st = app.state::<App>();
+    let active = *st.active_port.lock().unwrap();
     let s = st.store.lock().unwrap();
+    let port = active.unwrap_or(s.settings.mixed_port);
     let servers: Vec<Value> = s
         .profiles
         .iter()
@@ -1299,7 +1451,8 @@ fn ext_state(app: &AppHandle) -> Value {
         "now": now_secs(),
         "mode": s.settings.mode,
         "browser_only": s.settings.browser_only,
-        "port": s.settings.mixed_port,
+        // The port really in use: another one when the usual port was taken.
+        "port": port,
         "lang": s.settings.lang,
         "theme": s.settings.theme,
         "home": ip(&st.home.lock().unwrap()),
@@ -1438,6 +1591,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             let data_dir = app.path().app_data_dir()?;
+            // Debug builds only: test with separate data.
+            #[cfg(debug_assertions)]
+            let data_dir = std::env::var_os("MAXGUARD_DATA_DIR").map(PathBuf::from).unwrap_or(data_dir);
             #[cfg(not(target_os = "android"))]
             let res_dir = app.path().resource_dir()?;
             #[cfg(target_os = "android")]
@@ -1464,6 +1620,9 @@ pub fn run() {
                 exit: Mutex::new(None),
                 logs: Arc::new(Mutex::new(VecDeque::new())),
                 generation: AtomicU64::new(0),
+                conn: Mutex::new(()),
+                connecting: tokio::sync::Mutex::new(()),
+                drops: AtomicU32::new(0),
                 geodb,
                 #[cfg(desktop)]
                 tray_items: Mutex::new(vec![]),
@@ -1596,13 +1755,47 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building app")
-        .run(|app, ev| {
-            if let tauri::RunEvent::Exit = ev {
+        .run(|app, ev| match ev {
+            tauri::RunEvent::Exit => {
                 do_disconnect(app);
                 #[cfg(desktop)]
                 bridge::stop(&app.state::<App>().data_dir);
             }
+            // Swiped away from the recent apps while connected: the VPN goes on.
+            #[cfg(target_os = "android")]
+            tauri::RunEvent::ExitRequested { code: None, api, .. } => {
+                if *app.state::<App>().phase.lock().unwrap() != Phase::Off {
+                    api.prevent_exit();
+                }
+            }
+            // Opened again after that: the new screen needs a window.
+            #[cfg(target_os = "android")]
+            tauri::RunEvent::ActivityRequested { activity_id, .. } => {
+                let r = tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0]).and_then(|b| b.activity_id(activity_id).build());
+                if let Err(e) = r {
+                    app.state::<App>().push_log(format!("window: {e}"));
+                }
+            }
+            _ => {}
         });
+}
+
+#[cfg(test)]
+mod split_tests {
+    #[test]
+    fn finds_bad_ones_with_few_checks() {
+        let all: Vec<u32> = (0..200).collect();
+        let mut checks = 0;
+        let (good, bad) = super::split_bad(&all, &mut |l| {
+            checks += 1;
+            Ok(!l.contains(&7) && !l.contains(&150))
+        })
+        .unwrap();
+        assert_eq!(bad, [7, 150]);
+        assert_eq!(good.len(), 198);
+        assert!(good.is_sorted());
+        assert!(checks < 40, "{checks} checks");
+    }
 }
 
 #[cfg(test)]

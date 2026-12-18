@@ -67,9 +67,11 @@ mod imp {
     }
 
     /// Where the user's own proxy settings are kept while we are connected.
-    const BACKUP: &str = r"Software\Pol\ProxyBackup";
+    /// Debug builds use their own names, so running one can't disturb the
+    /// installed app's connection.
+    const BACKUP: &str = if cfg!(debug_assertions) { r"Software\Pol-debug\ProxyBackup" } else { r"Software\Pol\ProxyBackup" };
     const RUNONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
-    const RUNONCE_NAME: &str = "PolRestoreProxy";
+    const RUNONCE_NAME: &str = if cfg!(debug_assertions) { "PolRestoreProxyDebug" } else { "PolRestoreProxy" };
 
     pub fn set_system_proxy(port: u16) -> std::io::Result<()> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);

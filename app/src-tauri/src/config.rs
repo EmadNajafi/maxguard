@@ -91,6 +91,16 @@ pub fn clash_api(port: u16, secret: &str) -> Value {
     json!({"clash_api": {"external_controller": format!("127.0.0.1:{port}"), "secret": secret}})
 }
 
+/// Splits the TLS handshake with the server into several records. This has to
+/// be set on the outbound: the route option of the same name only touches the
+/// handshakes of apps, inside the tunnel. QUIC protocols have no TLS records.
+fn fragment_handshake(outbound: &mut Value) {
+    let over_tcp = matches!(outbound["type"].as_str(), Some("vless" | "vmess" | "trojan"));
+    if over_tcp && outbound["tls"]["enabled"] == true {
+        outbound["tls"]["record_fragment"] = json!(true);
+    }
+}
+
 /// Main config used while connected.
 /// `via_xray`: `outbound` is a SOCKS hop to a local Xray process.
 /// `udpgw`: for SSH with badvpn-udpgw, the local ports of the SOCKS inbound
@@ -98,6 +108,10 @@ pub fn clash_api(port: u16, secret: &str) -> Value {
 pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str, via_xray: bool, udpgw: Option<(u16, u16)>) -> Value {
     let mut proxy = outbound.clone();
     proxy["tag"] = json!("proxy");
+    // With Xray the TLS handshake happens inside Xray, which fragments it itself.
+    if s.tls_fragment && !via_xray {
+        fragment_handshake(&mut proxy);
+    }
 
     let mut inbounds = vec![json!({
         "type": "mixed",
@@ -144,11 +158,6 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
         route_rules.push(json!({"domain_suffix": [".ir"], "outbound": "direct"}));
         route_rules.push(json!({"rule_set": ["geoip-ir", "geosite-ir"], "outbound": "direct"}));
     }
-    // With Xray the TLS handshake happens inside Xray, which fragments it itself.
-    if s.tls_fragment && !via_xray {
-        // Applied before the final route so proxied TLS handshakes are fragmented.
-        route_rules.push(json!({"action": "route-options", "tls_record_fragment": true}));
-    }
     if udpgw.is_some() {
         // SSH carries only TCP: UDP that isn't sent direct goes through udpgw.
         route_rules.push(json!({"network": ["udp"], "outbound": "udpgw"}));
@@ -186,17 +195,17 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
 
 /// Android: the core runs as a normal app process whose own traffic is
 /// excluded from the VPN, so it has no interface to detect and no
-/// /etc/resolv.conf. `local_dns` is the phone's current DNS server. Apps'
-/// lookups reach the core through the tunnel and are answered with IPv4 only.
+/// /etc/resolv.conf. `dns_port` is the local relay that passes lookups to
+/// the phone's current DNS server (see `dnsrelay.rs`). Apps' lookups reach the core through the tunnel and are answered with IPv4 only.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn for_android(cfg: &mut Value, local_dns: &str) {
+pub fn for_android(cfg: &mut Value, dns_port: u16) {
     for ob in ["route"] {
         cfg[ob]["auto_detect_interface"] = json!(false);
     }
     if let Some(servers) = cfg["dns"]["servers"].as_array_mut() {
         for s in servers.iter_mut() {
             if s["type"] == "local" {
-                *s = json!({"type": "udp", "tag": s["tag"], "server": local_dns});
+                *s = json!({"type": "udp", "tag": s["tag"], "server": "127.0.0.1", "server_port": dns_port});
             }
         }
     }
@@ -207,12 +216,15 @@ pub fn for_android(cfg: &mut Value, local_dns: &str) {
 
 /// Config with every profile as an outbound and no inbounds, used to
 /// measure real delays through the clash API.
-pub fn build_tester(outbounds: &[(String, Value)], clash_port: u16, secret: &str) -> Value {
+pub fn build_tester(outbounds: &[(String, Value)], fragment: bool, clash_port: u16, secret: &str) -> Value {
     let mut obs: Vec<Value> = outbounds
         .iter()
         .map(|(tag, ob)| {
             let mut o = ob.clone();
             o["tag"] = json!(tag);
+            if fragment {
+                fragment_handshake(&mut o);
+            }
             o
         })
         .collect();
@@ -252,6 +264,53 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources")
     }
 
+    /// The handshake that leaves for the server really is split: `sing-box
+    /// check` accepts options that do nothing, so this looks at the bytes.
+    #[test]
+    fn fragment_splits_the_handshake_to_the_server() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join("pol-fragment-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let records = |fragment: bool| -> usize {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let p = parse_link(&format!("trojan://pw@127.0.0.1:{port}?sni=front.example.org&fp=chrome#t")).unwrap();
+            let mixed = crate::core::free_port();
+            let s = Settings { tls_fragment: fragment, bypass_iran: false, mixed_port: mixed, ..Default::default() };
+            let (none, clash) = (PathBuf::new(), crate::core::free_port());
+            let cfg = build(&p.outbound, &s, &RulePaths { geoip_ir: &none, geosite_ir: &none }, clash, "x", false, None);
+            let path = dir.join(format!("f{fragment}.json"));
+            std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let _core = crate::core::spawn(&res().join("sing-box.exe"), &path, &dir, clash, "x".into(), |_| {}).unwrap();
+            let mut app = (0..100)
+                .find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    std::net::TcpStream::connect(("127.0.0.1", mixed)).ok()
+                })
+                .expect("core didn't start");
+            app.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            app.write_all(b"hello").unwrap();
+            let (mut conn, _) = server.accept().unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+            let (mut got, mut buf) = (vec![], [0u8; 4096]);
+            while let Ok(n) = conn.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let (mut i, mut count) = (0, 0);
+            while i + 5 <= got.len() && got[i] == 22 {
+                i += 5 + u16::from_be_bytes([got[i + 3], got[i + 4]]) as usize;
+                count += 1;
+            }
+            count
+        };
+        assert_eq!(records(false), 1);
+        assert!(records(true) > 1, "handshake was not split");
+    }
+
     /// Every generated config must pass `sing-box check` in both modes.
     #[test]
     fn generated_configs_pass_singbox_check() {
@@ -289,9 +348,15 @@ mod tests {
         }
         let all: Vec<(String, Value)> = SAMPLES.iter().enumerate().map(|(i, l)| (format!("p{i}"), parse_link(l).unwrap().outbound)).collect();
         let path = dir.join("tester.json");
-        std::fs::write(&path, serde_json::to_vec_pretty(&build_tester(&all, 19998, "x")).unwrap()).unwrap();
-        if let Err(e) = crate::core::check(&exe, &path, &dir) {
-            failures.push(format!("tester: {e}"));
+        for android in [false, true] {
+            let mut cfg = build_tester(&all, true, 19998, "x");
+            if android {
+                for_android(&mut cfg, 19997);
+            }
+            std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+            if let Err(e) = crate::core::check(&exe, &path, &dir) {
+                failures.push(format!("tester android={android}: {e}"));
+            }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }

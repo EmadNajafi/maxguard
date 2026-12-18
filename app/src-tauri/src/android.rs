@@ -7,9 +7,14 @@
 //! servers directly) and hands the tunnel to hev-socks5-tunnel, which sends
 //! every connection to sing-box's local SOCKS port.
 
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::{JNIEnv, JavaVM};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Runtime, Wry};
 
@@ -30,6 +35,46 @@ fn call<T: DeserializeOwned, R: Runtime>(app: &AppHandle<R>, cmd: &str, args: Va
     vpn.0.run_mobile_plugin::<T>(cmd, args).map_err(|e| e.to_string())
 }
 
+static BRIDGE: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+
+/// Kotlin's `VpnBridge` hands itself over when the app starts.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_maxguard_vpn_VpnBridge_register(env: JNIEnv, class: JClass) {
+    if let (Ok(vm), Ok(class)) = (env.get_java_vm(), env.new_global_ref(class)) {
+        let _ = BRIDGE.set((vm, class));
+    }
+}
+
+/// Calls a static function of `VpnBridge` and returns its text ("" when it
+/// returns nothing). Unlike `call` this needs no open screen.
+fn bridge(method: &str, port: Option<u16>, texts: &[&str]) -> Result<String, String> {
+    let (vm, class) = BRIDGE.get().ok_or("VPN bridge missing")?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let returns_text = matches!(method, "start" | "status");
+    let r = env.with_local_frame(16, |env| -> jni::errors::Result<String> {
+        let texts: Vec<JObject> = texts.iter().map(|t| env.new_string(t).map(JObject::from)).collect::<Result<_, _>>()?;
+        let mut args: Vec<JValue> = port.iter().map(|p| JValue::Int(*p as i32)).collect();
+        args.extend(texts.iter().map(JValue::Object));
+        let sig = format!(
+            "({}{}){}",
+            if port.is_some() { "I" } else { "" },
+            "Ljava/lang/String;".repeat(texts.len()),
+            if returns_text { "Ljava/lang/String;" } else { "V" }
+        );
+        let class: &JClass = class.as_obj().into();
+        let v = env.call_static_method(class, method, sig, &args)?;
+        if !returns_text {
+            return Ok(String::new());
+        }
+        let s = JString::from(v.l()?);
+        Ok(env.get_string(&s)?.into())
+    });
+    if r.is_err() {
+        let _ = env.exception_clear();
+    }
+    r.map_err(|e| e.to_string())
+}
+
 /// Asks for VPN permission when needed (Android shows its own dialog the first
 /// time). Waits for the user's answer, so call it off the main thread.
 pub async fn prepare(app: &AppHandle) -> Result<bool, String> {
@@ -41,12 +86,11 @@ pub async fn prepare(app: &AppHandle) -> Result<bool, String> {
 }
 
 /// Starts the tunnel to sing-box's SOCKS port.
-pub fn start(app: &AppHandle, socks_port: u16, title: &str, text: &str, stop_label: &str) -> Result<(), String> {
-    let v: Value = call(app, "start", json!({"socksPort": socks_port, "title": title, "text": text, "stopLabel": stop_label}))?;
-    if v["ok"].as_bool() == Some(true) {
-        Ok(())
-    } else {
-        Err(v["error"].as_str().unwrap_or("VPN failed to start").to_string())
+/// Waits for it, so not for the main thread.
+pub fn start(socks_port: u16, title: &str, text: &str, stop_label: &str) -> Result<(), String> {
+    match bridge("start", Some(socks_port), &[title, text, stop_label])? {
+        e if e.is_empty() => Ok(()),
+        e => Err(e),
     }
 }
 
@@ -54,22 +98,58 @@ pub fn set_bar_color(app: &AppHandle, color: &str, light: bool) {
     let _ = call::<Value, _>(app, "setBarColor", json!({"color": color, "light": light}));
 }
 
-pub fn stop(app: &AppHandle) {
-    let _ = call::<Value, _>(app, "stop", json!({}));
+pub fn stop() {
+    let _ = bridge("stop", None, &[]);
+}
+
+/// Whether the app was on screen when the status was last read.
+static VISIBLE: AtomicBool = AtomicBool::new(true);
+
+pub fn visible() -> bool {
+    VISIBLE.load(Ordering::Relaxed)
+}
+
+/// Reads the state of the phone: notes whether the app is on screen and which
+/// DNS server the phone uses now, and returns whether the VPN is up.
+fn read_status() -> bool {
+    let v: Value = bridge("status", None, &[]).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    VISIBLE.store(v["visible"].as_bool() != Some(false), Ordering::Relaxed);
+    use_dns(&v);
+    v["running"].as_bool() == Some(true)
 }
 
 /// False once the user stopped the VPN from Android (notification, settings,
 /// or another VPN app took over).
-pub fn running(app: &AppHandle) -> bool {
-    call::<Value, _>(app, "status", json!({})).map(|v| v["running"].as_bool() == Some(true)).unwrap_or(false)
+pub fn running() -> bool {
+    read_status()
 }
 
-/// The phone's current DNS server, for lookups that must not use the proxy.
-pub fn local_dns(app: &AppHandle) -> String {
-    call::<Value, _>(app, "networkInfo", json!({}))
-        .ok()
-        .and_then(|v| v["dns"].as_array().and_then(|a| a.iter().filter_map(|d| d.as_str()).find(|d| !d.contains(':')).map(String::from)))
-        .unwrap_or_else(|| "1.1.1.1".into())
+/// Shows a notification that stays after the VPN's own one is gone.
+pub fn notify(title: &str, text: &str) {
+    let _ = bridge("notifyUser", None, &[title, text]);
+}
+
+/// The DNS server the relay passes lookups to.
+fn upstream() -> &'static crate::dnsrelay::Upstream {
+    static UPSTREAM: OnceLock<crate::dnsrelay::Upstream> = OnceLock::new();
+    UPSTREAM.get_or_init(|| Arc::new(Mutex::new(SocketAddr::from(([1, 1, 1, 1], 53)))))
+}
+
+/// Points the relay at the phone's current DNS server, IPv4 first. Between
+/// two networks there is none: the last one stays.
+fn use_dns(v: &Value) {
+    let ips: Vec<IpAddr> = v["dns"].as_array().map(|a| a.iter().filter_map(|d| d.as_str()?.parse().ok()).collect()).unwrap_or_default();
+    if let Some(ip) = ips.iter().find(|i| i.is_ipv4()).or(ips.first()) {
+        *upstream().lock().unwrap() = SocketAddr::new(*ip, 53);
+    }
+}
+
+/// Local port of the DNS relay (started on first use), for lookups that must
+/// not use the proxy.
+pub async fn dns_port() -> Result<u16, String> {
+    static PORT: tokio::sync::OnceCell<u16> = tokio::sync::OnceCell::const_new();
+    read_status();
+    PORT.get_or_try_init(|| crate::dnsrelay::start(upstream().clone())).await.copied().map_err(|e| format!("DNS: {e}"))
 }
 
 /// The folder holding this app's native libraries, where the cores are
