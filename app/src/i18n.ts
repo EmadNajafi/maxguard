@@ -184,6 +184,10 @@ const D = {
   "upd.downloading": ["در حال دانلود… {p}", "Downloading… {p}"],
   "upd.installing": ["در حال نصب؛ برنامه خودش دوباره باز می‌شود", "Installing; MaxGuard will reopen by itself"],
   "upd.note": ["هنگام نصب، اتصال قطع می‌شود و برنامه بسته و دوباره باز می‌شود. سرورها و تنظیمات سر جایشان می‌مانند.", "Installing closes the connection, then MaxGuard closes and reopens. Your servers and settings stay."],
+  "upd.noteAndroid": ["بعد از دانلود، اندروید برای نصب از تو می‌پرسد (بار اول باید به MaxGuard اجازهٔ نصب برنامه بدهی). هنگام نصب، اتصال قطع می‌شود؛ بعدش برنامه را دوباره باز کن. سرورها و تنظیمات سر جایشان می‌مانند.", "After the download, Android asks you to confirm (the first time, allow MaxGuard to install apps). Installing closes the connection; open MaxGuard again afterwards. Your servers and settings stay."],
+  "upd.ready": ["نسخهٔ جدید دانلود شده است. اگر هنوز نصبش نکرده‌ای، دوباره «نصب» را بزن.", "The new version is downloaded. If you haven't installed it yet, tap Install again."],
+  "upd.installReady": ["نصب", "Install"],
+  "upd.later": ["بعداً", "Later"],
   "upd.signed": ["فقط به‌روزرسانی‌هایی نصب می‌شوند که با امضای MaxGuard امضا شده باشند.", "Only updates signed with MaxGuard's key are installed."],
   "set.aboutText": [
     "هسته‌های sing-box 1.14.9 (GPL-3.0) و Xray-core 26.11.9 (MPL-2.0) · پایگاه داده کشورها DB-IP Lite (CC BY 4.0، db-ip.com) · قوانین ایران از Chocolate4U/Iran-sing-box-rules (GPL-3.0) · نقشه از Natural Earth",

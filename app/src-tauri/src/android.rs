@@ -50,7 +50,7 @@ pub extern "system" fn Java_com_maxguard_vpn_VpnBridge_register(env: JNIEnv, cla
 fn bridge(method: &str, port: Option<u16>, texts: &[&str]) -> Result<String, String> {
     let (vm, class) = BRIDGE.get().ok_or("VPN bridge missing")?;
     let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
-    let returns_text = matches!(method, "start" | "status");
+    let returns_text = matches!(method, "start" | "status" | "installApk");
     let r = env.with_local_frame(16, |env| -> jni::errors::Result<String> {
         let texts: Vec<JObject> = texts.iter().map(|t| env.new_string(t).map(JObject::from)).collect::<Result<_, _>>()?;
         let mut args: Vec<JValue> = port.iter().map(|p| JValue::Int(*p as i32)).collect();
@@ -127,6 +127,14 @@ pub fn running() -> bool {
 /// Shows a notification that stays after the VPN's own one is gone.
 pub fn notify(title: &str, text: &str) {
     let _ = bridge("notifyUser", None, &[title, text]);
+}
+
+/// Opens Android's installer for a downloaded APK; Android asks the user.
+pub fn install_apk(apk: &Path) -> Result<(), String> {
+    match bridge("installApk", None, &[&apk.to_string_lossy()])? {
+        e if e.is_empty() => Ok(()),
+        e => Err(e),
+    }
 }
 
 /// The DNS server the relay passes lookups to.

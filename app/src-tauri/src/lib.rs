@@ -1211,20 +1211,79 @@ fn set_bar_color(app: AppHandle, color: String, light: bool) {
 }
 
 // ---------- app updates ----------
-// Desktop: signed in-app updates (updates.rs). Android installs new APKs from
-// the releases page instead.
+// Signed updates from the GitHub releases. Desktop: updates.rs. Android:
+// apkupdate.rs downloads and checks the APK, then Android asks the user.
 #[cfg(desktop)]
 mod updates;
-#[cfg(mobile)]
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(test, allow(dead_code))]
+mod apkupdate;
+#[cfg(target_os = "android")]
 mod updates {
-    use tauri::AppHandle;
-    #[tauri::command]
-    pub async fn check_update(app: AppHandle) -> Result<serde_json::Value, String> {
-        Ok(serde_json::json!({"current": app.package_info().version.to_string(), "available": false, "mobile": true}))
+    use super::*;
+
+    /// The update found by `check_update`. Locked during a download, so that
+    /// a second tap waits for the first one's file.
+    static FOUND: tokio::sync::Mutex<Option<apkupdate::Found>> = tokio::sync::Mutex::const_new(None);
+
+    fn dir(app: &AppHandle) -> Result<PathBuf, String> {
+        Ok(app.path().app_cache_dir().map_err(|e| e.to_string())?.join("updates"))
     }
+
+    /// Ways to reach GitHub: directly (this app is outside its own VPN), then
+    /// through the connected server.
+    fn routes(app: &AppHandle) -> Vec<Option<u16>> {
+        let st = app.state::<App>();
+        let connected = *st.phase.lock().unwrap() == Phase::On;
+        let port = *st.active_port.lock().unwrap();
+        std::iter::once(None).chain(port.filter(|_| connected).map(Some)).collect()
+    }
+
     #[tauri::command]
-    pub async fn install_update() -> Result<(), String> {
-        Err("not available".into())
+    pub async fn check_update(app: AppHandle) -> Result<Value, String> {
+        let current = app.package_info().version.to_string();
+        let mut r = Err(String::new());
+        for via in routes(&app) {
+            r = apkupdate::check(apkupdate::FEED, &current, via).await;
+            if r.is_ok() {
+                break;
+            }
+        }
+        let found = r.map_err(|e| tr!("بررسی به‌روزرسانی ممکن نشد: {e}", "Couldn't check for updates: {e}"))?;
+        let out = match &found {
+            Some(f) => json!({"current": current, "available": true, "version": f.version, "notes": f.notes}),
+            None => json!({"current": current, "available": false}),
+        };
+        let mut slot = FOUND.lock().await;
+        if let Ok(d) = dir(&app) {
+            apkupdate::tidy(&d, found.as_ref());
+        }
+        *slot = found;
+        Ok(out)
+    }
+
+    /// Downloads the update found by `check_update` (progress as
+    /// "update_progress"), checks its signature and opens Android's installer.
+    #[tauri::command]
+    pub async fn install_update(app: AppHandle) -> Result<(), String> {
+        let slot = FOUND.lock().await;
+        let f = slot.as_ref().ok_or_else(|| tr!("اول به‌روزرسانی را بررسی کن", "Check for updates first"))?;
+        let dir = dir(&app)?;
+        let mut r = apkupdate::ready(f, &dir).await.ok_or_else(String::new);
+        if r.is_err() {
+            for via in routes(&app) {
+                let a = app.clone();
+                r = apkupdate::download(f, &dir, via, move |got, total| {
+                    let _ = a.emit("update_progress", json!({"got": got, "total": total}));
+                })
+                .await;
+                if r.is_ok() {
+                    break;
+                }
+            }
+        }
+        let apk = r.map_err(|e| tr!("دانلود به‌روزرسانی ناموفق بود: {e}", "Downloading the update failed: {e}"))?;
+        android::install_apk(&apk).map_err(|e| tr!("نصب به‌روزرسانی ناموفق بود: {e}", "Installing the update failed: {e}"))
     }
 }
 #[cfg(desktop)]

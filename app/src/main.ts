@@ -809,7 +809,7 @@ let appVersion = "";
 
 type UpdState =
   | { s: "idle" } | { s: "checking" } | { s: "latest" } | { s: "error"; msg: string }
-  | { s: "available"; version: string; notes?: string | null }
+  | { s: "available"; version: string; notes?: string | null; ready?: boolean }
   | { s: "downloading"; version: string; got: number; total: number | null }
   | { s: "installing" };
 let upd: UpdState = { s: "idle" };
@@ -826,8 +826,8 @@ function renderUpdate() {
     case "available":
       box.innerHTML = `<div class="upd new"><b>${t("upd.available", { v: esc(upd.version) })}</b>
         ${upd.notes ? `<div class="notes" dir="auto">${esc(upd.notes)}</div>` : ""}
-        <div class="small">${t("upd.note")} ${t("upd.signed")}</div>
-        <div><button class="primary" id="btnUpdGo">${t("upd.install")}</button></div></div>`;
+        <div class="small">${upd.ready ? t("upd.ready") : `${t(MOBILE ? "upd.noteAndroid" : "upd.note")} ${t("upd.signed")}`}</div>
+        <div><button class="primary" id="btnUpdGo">${t(upd.ready ? "upd.installReady" : "upd.install")}</button></div></div>`;
       $("btnUpdGo").onclick = installUpdate;
       break;
     case "downloading": {
@@ -841,7 +841,7 @@ function renderUpdate() {
   }
 }
 
-async function checkUpdate() {
+async function checkUpdate(): Promise<UpdState> {
   upd = { s: "checking" }; renderUpdate();
   try {
     const r = await invoke<{ available: boolean; version?: string; notes?: string | null }>("check_update");
@@ -850,17 +850,62 @@ async function checkUpdate() {
     upd = { s: "error", msg: String(e) };
   }
   renderUpdate();
+  return upd;
 }
 
 async function installUpdate() {
   if (upd.s !== "available") return;
+  const found = upd;
   upd = { s: "downloading", version: upd.version, got: 0, total: null }; renderUpdate();
   try {
     await invoke("install_update");
+    // Android asks the user now, who may say no: the button stays usable.
+    if (MOBILE) { upd = { ...found, ready: true }; renderUpdate(); }
   } catch (e) {
     upd = { s: "error", msg: String(e) }; renderUpdate();
   }
 }
+
+/** Phones: looks for a new version by itself, at most twice a day, and offers
+ *  it. Without internet it stays quiet and tries again at the next chance. */
+const AUTO_CHECK_MS = 12 * 3600e3, LATER_MS = 3 * 24 * 3600e3;
+let lastAutoCheck = 0;
+async function autoCheckUpdate() {
+  if (!MOBILE || document.hidden || Date.now() - lastAutoCheck < AUTO_CHECK_MS) return;
+  if (upd.s !== "idle" && upd.s !== "latest" && upd.s !== "error") return;
+  lastAutoCheck = Date.now();
+  const r = await checkUpdate();
+  if (r.s === "error") { lastAutoCheck = 0; upd = { s: "idle" }; renderUpdate(); }
+  else if (r.s === "available") offerUpdate(r.version, r.notes);
+}
+
+function offerUpdate(version: string, notes?: string | null) {
+  const later = JSON.parse(localStorage.getItem("updLater") ?? "null") as { version: string; at: number } | null;
+  if (later?.version === version && Date.now() - later.at < LATER_MS) return;
+  const m = $("modal");
+  // Something else is being asked: Settings shows the update anyway.
+  if (!m.classList.contains("hidden")) return;
+  m.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="mt">
+    <h3 id="mt">${t("upd.available", { v: esc(version) })}</h3>
+    ${notes ? `<p dir="auto" style="white-space:pre-wrap">${esc(notes)}</p>` : ""}
+    <p class="small">${t("upd.noteAndroid")}</p>
+    <div class="actions">
+      <button class="primary" id="mUpdGo">${t("upd.install")}</button>
+      <button id="mUpdLater">${t("upd.later")}</button>
+    </div></div>`;
+  m.classList.remove("hidden");
+  $("mUpdGo").onclick = () => {
+    closeModal();
+    showView("settings");
+    document.getElementById("updBox")?.scrollIntoView({ block: "center" });
+    installUpdate();
+  };
+  $("mUpdLater").onclick = () => {
+    localStorage.setItem("updLater", JSON.stringify({ version, at: Date.now() }));
+    closeModal();
+  };
+}
+document.addEventListener("visibilitychange", () => { autoCheckUpdate(); });
 
 async function renderSettings() {
   if (!snap) return;
@@ -895,11 +940,11 @@ async function renderSettings() {
   <div class="card"><h3>${t("set.about")}</h3>
     <div class="muted">${t("set.aboutText")}</div>
     <div class="opt"><div class="txt"><div>${t("upd.version")}</div><div dir="ltr" class="ver" id="appVer">${esc(appVersion)}</div></div>
-      ${MOBILE ? "" : `<button class="primary" id="btnUpd">${t("upd.check")}</button>`}</div>
-    ${MOBILE ? "" : `<div id="updBox"></div>`}
+      <button class="primary" id="btnUpd">${t("upd.check")}</button></div>
+    <div id="updBox"></div>
   </div>`;
   const ub = document.getElementById("btnUpd");
-  if (ub) ub.onclick = checkUpdate;
+  if (ub) ub.onclick = () => { checkUpdate(); };
   if (!appVersion) getVersion().then((v) => { appVersion = v; const el = document.getElementById("appVer"); if (el) el.textContent = v; }).catch(() => {});
   renderUpdate();
   ($("optDns") as HTMLSelectElement).value = s.remote_dns;
@@ -1020,6 +1065,8 @@ function apply(s: Snapshot) {
   const sj = JSON.stringify([s.settings, s.elevated]);
   if (sj !== lastSettingsJson) { lastSettingsJson = sj; renderSettings(); }
   if (prevPhase === "connecting" && s.phase === "off" && s.error === "need_admin") showAdminModal();
+  // GitHub may be reachable only now.
+  if (prevPhase && prevPhase !== "on" && s.phase === "on") setTimeout(autoCheckUpdate, 3000);
 }
 
 async function init() {
@@ -1062,5 +1109,6 @@ async function init() {
   logLines = (await call<string[]>("get_logs")) ?? [];
   const s = await call<Snapshot>("get_snapshot");
   if (s) apply(s);
+  setTimeout(autoCheckUpdate, 4000);
 }
 init();

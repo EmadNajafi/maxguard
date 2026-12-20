@@ -46,7 +46,7 @@ export function installMock() {
     }
     if (cmd === "plugin:app|version") return "1.3.0";
     if (cmd === "check_update") return new Promise((r) => setTimeout(() => r({ current: "1.3.0", available: true, version: "1.3.1", notes: "• رفع مشکل تست سرورها\n• پینگ واقعی" }), 700));
-    if (cmd === "install_update") return new Promise((r) => { let got = 0; const iv = setInterval(() => { got += 7e6; emit("update_progress", { got: Math.min(got, 34e6), total: 34e6 }); if (got >= 34e6) { clearInterval(iv); emit("update_progress", { installing: true }); r(null); } }, 400); });
+    if (cmd === "install_update") return new Promise((r) => { let got = 0; const iv = setInterval(() => { got += 7e6; emit("update_progress", { got: Math.min(got, 34e6), total: 34e6 }); if (got >= 34e6) { clearInterval(iv); if (!/Android/i.test(navigator.userAgent)) emit("update_progress", { installing: true }); r(null); } }, 400); });
     if (cmd === "update_profile") { const p = snap.profiles.find((x: any) => x.id === args.id); if (p) { if (args.name) p.name = args.name; if (args.link) p.link = args.link; } setTimeout(() => emit("snapshot", { ...snap })); return null; }
     if (cmd === "connect" || cmd === "disconnect") { snap.phase = cmd === "connect" ? "on" : "off"; setTimeout(() => emit("snapshot", { ...snap })); if (cmd === "connect") { let n = 0; const iv = setInterval(() => { if (n > 3) return clearInterval(iv); const q = [[116, null, 0], [118, 2, 0], [115, 3, 0], [114, 3, 0]]; emit("live_delay", { delay: 262 }); emit("quality", { ping: q[n][0], jitter: q[n][1], loss: q[n][2], n: n + 1 }); n++; }, 1500); } return null; }
     if (cmd === "save_settings") { snap.settings = args.settings; setTimeout(() => emit("snapshot", { ...snap })); return null; }

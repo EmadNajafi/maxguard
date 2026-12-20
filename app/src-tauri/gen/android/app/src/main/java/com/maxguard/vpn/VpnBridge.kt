@@ -5,8 +5,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.os.Build
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * Called straight from Rust (src/android.rs) through JNI. Tauri's own plugin
@@ -78,6 +80,25 @@ object VpnBridge {
             cm.getLinkProperties(cm.activeNetwork)?.dnsServers?.forEach { dns.put(it.hostAddress) }
         }
         return JSONObject().put("running", MaxGuardVpnService.running).put("visible", shown != null).put("dns", dns).toString()
+    }
+
+    /** Opens Android's installer for [path]. Returns "" or what went wrong.
+     *  Android only lets an app that is on screen open it: after a download
+     *  that ended in the background this does nothing, and the user taps
+     *  Install when back. */
+    @JvmStatic fun installApk(path: String): String {
+        val a = shown ?: return ""
+        return try {
+            val uri = FileProvider.getUriForFile(app, app.packageName + ".fileprovider", File(path))
+            a.startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            ""
+        } catch (e: Exception) {
+            e.message ?: e.toString()
+        }
     }
 
     @JvmStatic fun notifyUser(title: String, text: String) {

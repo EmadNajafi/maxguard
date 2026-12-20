@@ -70,7 +70,12 @@ npm run tauri build
    ```powershell
    node scripts/latest-json.mjs <installer.exe> [notes.txt] > latest.json
    ```
-برنامه فید را از `releases/latest/download/latest.json` می‌خواند و امضا را با کلید عمومی داخل `tauri.conf.json` بررسی می‌کند.
+4. همین کار را برای اندروید هم بکن (فایل APK با همان کلید امضا می‌شود) و `latest-android.json` را کنار APK آپلود کن:
+   ```powershell
+   npx tauri signer sign -f <مسیر کلید> -p "" <app.apk>
+   node scripts/latest-json.mjs <app.apk> [notes.txt] > latest-android.json
+   ```
+برنامه فید را از `releases/latest/download/latest.json` (اندروید: `latest-android.json`) می‌خواند و امضا را با کلید عمومی داخل `tauri.conf.json` بررسی می‌کند. چون فقط آخرین Release خوانده می‌شود، هر انتشار باید هر دو فید را داشته باشد.
 
 ## اکستنشن مرورگر
 اکستنشن خودش به سرور وصل نمی‌شود (مرورگر به اکستنشن اجازهٔ اتصال مستقیم TCP/UDP نمی‌دهد)؛ همه‌چیز از برنامه می‌گذرد:
@@ -89,7 +94,8 @@ npm run tauri build
 ساختار:
 - `MaxGuardVpnService` (Kotlin، در `gen/android/.../com/maxguard/vpn`) تونل VPN را باز می‌کند و آن را به hev-socks5-tunnel می‌دهد که همهٔ اتصال‌ها را به پورت SOCKS محلی sing-box می‌فرستد. ترافیک خود برنامه (و هسته‌ها) از VPN بیرون است.
 - sing-box و Xray همان برنامه‌های رسمی اندروید هستند که با اسم `libsingbox.so` و `libxray.so` در پوشهٔ کتابخانه‌های برنامه قرار می‌گیرند (اندروید فقط از آن‌جا اجازهٔ اجرا می‌دهد).
-- `app/src-tauri/src/android.rs`: ارتباط Rust با سرویس VPN. چیزهای مخصوص ویندوز (سینی، اکستنشن، به‌روزرسانی خودکار، پراکسی سیستم) در اندروید ساخته نمی‌شوند.
+- `app/src-tauri/src/android.rs`: ارتباط Rust با سرویس VPN. چیزهای مخصوص ویندوز (سینی، اکستنشن، پراکسی سیستم) در اندروید ساخته نمی‌شوند.
+- `app/src-tauri/src/apkupdate.rs`: به‌روزرسانی اندروید. برنامه نسخهٔ جدید را خودش پیدا و دانلود می‌کند و امضایش را بررسی می‌کند؛ نصب را خود اندروید بعد از تأیید کاربر انجام می‌دهد. برای ساخت نسخهٔ آزمایشی با فید دیگر، هنگام ساخت `MAXGUARD_ANDROID_FEED` را بگذار (برای انتشار هرگز).
 
 ساخت (نیاز به Android SDK و NDK r28، JDK 17+ و هدف Rust `aarch64-linux-android`):
 
