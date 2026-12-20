@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/maxguard-shield.svg" width="160" alt="MaxGuard"></p>
+<p align="center"><img src="assets/maxguard-icon.svg" width="128" alt="MaxGuard"></p>
 
 # MaxGuard — کلاینت VPN ویندوز
 
@@ -115,7 +115,7 @@ cargo test --lib live_ -- --ignored --nocapture    # اتصال واقعی به 
 ## لوگو
 فایل‌های لوگو در `assets/` با `node scripts/gen-logo.mjs` ساخته می‌شوند و آیکون‌های برنامه با `cd app && npx tauri icon ../assets/maxguard-icon.svg`.
 
-آیکون اندروید دو لایه دارد (`assets/android-icon-bg.svg` و `assets/android-icon-fg.svg`). برای ساختش یک فایل manifest به `tauri icon` بده (`{"default": "<icon.png>", "android_bg": "<bg.svg>", "android_fg": "<fg.svg>", "android_fg_scale": 100}`) و پوشهٔ `android` خروجی را در `app/src-tauri/gen/android/app/src/main/res` کپی کن.
+آیکون اندروید دو لایه دارد (`assets/android-icon-bg.svg` و `assets/android-icon-fg.svg`). برای ساختش یک فایل manifest به `tauri icon` بده (`{"default": "<icon.png>", "android_bg": "<bg.svg>", "android_fg": "<fg.svg>", "android_fg_scale": 100}`) و پوشهٔ `android` خروجی را در `app/src-tauri/gen/android/app/src/main/res` کپی کن. فایل‌های `ic_launcher.png` و `ic_launcher_round.png` (برای اندروید ۷) را از خروجی همان `tauri icon ../assets/maxguard-icon.svg` بردار، چون از روی دو لایه بریده ساخته می‌شوند.
 
 ## به‌روزرسانی از «پل»
 نصب MaxGuard برنامهٔ قدیمی «پل» را خودش حذف می‌کند. سرورها و تنظیمات سر جایشان می‌مانند، چون هر دو از یک پوشهٔ داده استفاده می‌کنند. اگر «اجرا با روشن شدن ویندوز» روشن بود، برای MaxGuard هم روشن می‌ماند.

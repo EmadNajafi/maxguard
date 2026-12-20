@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MaxGuard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "__MSG_desc__",
   "default_locale": "en",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArrB7P1S2+DDxsBNLx7LGPGZS71Vl240v1fP0rUGqjeAMzBRrhW7BCiAfYBi2eYxChUkMhpJYQG6jdw62D4yJdwxlnxJVDQ52yeESL/RfTYCzB2N4+SHOX86q67gXLCc045ISKgw6RGrcePsDkaGdUKyWyCpAPz+yI6e2ey30PkQzzooJsn/p+BNaAx+/mOMrNovMMHnLBzUh4VH1xEsoDYgIb7Nu7PRtmpYNE3Kr2gnizsz1EQbf/cVovf10mt9yfQgqQE4gTtakTdsil8qlGWbGl9EADxyrM2Tp/Pz++7vF6mIPTv70ci03l3o7mM3Daj0Wwv+EmylzqwzDOoaYkQIDAQAB",
