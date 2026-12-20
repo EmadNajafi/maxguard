@@ -163,18 +163,42 @@ impl App {
 fn emit_snapshot(app: &AppHandle) {
     let st = app.state::<App>();
     let _ = app.emit("snapshot", st.snapshot());
-    let on = *st.phase.lock().unwrap() != Phase::Off;
+    // On the main thread, without waiting for it: the tray can only be changed
+    // there, and the last change posted always sees the latest phase.
     #[cfg(desktop)]
     {
-        let items = st.tray_items.lock().unwrap();
-        if let [toggle, show, quit] = items.as_slice() {
-            let _ = toggle.set_text(if on { tr!("قطع اتصال", "Disconnect") } else { tr!("اتصال", "Connect") });
-            let _ = show.set_text(tr!("نمایش برنامه", "Show MaxGuard"));
-            let _ = quit.set_text(tr!("خروج", "Quit"));
-        }
+        let a = app.clone();
+        let _ = app.run_on_main_thread(move || update_tray(&a));
     }
-    #[cfg(mobile)]
-    let _ = on;
+}
+
+/// Tray menu texts and icon: in color only while connected.
+#[cfg(desktop)]
+fn update_tray(app: &AppHandle) {
+    static COLORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let st = app.state::<App>();
+    let phase = st.phase.lock().unwrap().clone();
+    if let [toggle, show, quit] = st.tray_items.lock().unwrap().as_slice() {
+        let _ = toggle.set_text(if phase != Phase::Off { tr!("قطع اتصال", "Disconnect") } else { tr!("اتصال", "Connect") });
+        let _ = show.set_text(tr!("نمایش برنامه", "Show MaxGuard"));
+        let _ = quit.set_text(tr!("خروج", "Quit"));
+    }
+    let (Some(tray), Some(icon)) = (app.tray_by_id("main"), app.default_window_icon()) else { return };
+    let on = phase == Phase::On;
+    if COLORED.swap(on, Ordering::Relaxed) != on {
+        let _ = tray.set_icon(Some(if on { icon.clone() } else { grey_icon(icon) }));
+    }
+}
+
+/// The icon without color, darkened so it shows on light and dark taskbars.
+#[cfg(desktop)]
+fn grey_icon(icon: &tauri::image::Image) -> tauri::image::Image<'static> {
+    let mut px = icon.rgba().to_vec();
+    for p in px.chunks_exact_mut(4) {
+        let light = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
+        p[..3].fill((light * 65 / 100) as u8);
+    }
+    tauri::image::Image::new_owned(px, icon.width(), icon.height())
 }
 
 // ---------- IP lookups ----------
@@ -1705,7 +1729,7 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&toggle, &show, &quit])?;
             *app.state::<App>().tray_items.lock().unwrap() = vec![toggle, show, quit];
             TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().unwrap().clone())
+                .icon(grey_icon(app.default_window_icon().unwrap()))
                 .tooltip("MaxGuard")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
