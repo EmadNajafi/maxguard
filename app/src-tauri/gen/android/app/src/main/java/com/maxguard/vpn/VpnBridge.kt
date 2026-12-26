@@ -72,14 +72,21 @@ object VpnBridge {
 
     /** JSON: is the VPN up, is the app on screen, and the current network's
      *  DNS servers. This app is outside its own VPN, so those are the Wi-Fi's
-     *  or mobile network's even while connected. */
+     *  or mobile network's even while connected. Also which network that is
+     *  (0: none) and how many packets apps sent into the tunnel. */
     @JvmStatic fun status(): String {
         val dns = JSONArray()
+        var net = 0L
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            net = try { cm.activeNetwork?.networkHandle ?: 0L } catch (_: Throwable) { 0L }
             cm.getLinkProperties(cm.activeNetwork)?.dnsServers?.forEach { dns.put(it.hostAddress) }
         }
-        return JSONObject().put("running", MaxGuardVpnService.running).put("visible", shown != null).put("dns", dns).toString()
+        // Never fails: without an answer the app would take the VPN for stopped.
+        val packets = try {
+            if (MaxGuardVpnService.running) TProxyService.TProxyGetStats()?.getOrNull(0) ?: 0L else 0L
+        } catch (_: Throwable) { 0L }
+        return JSONObject().put("net", net).put("packets", packets).put("running", MaxGuardVpnService.running).put("visible", shown != null).put("dns", dns).toString()
     }
 
     /** Opens Android's installer for [path]. Returns "" or what went wrong.

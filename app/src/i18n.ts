@@ -23,6 +23,7 @@ const D = {
   "status.connectedTo": ["متصل به {c}", "Connected to {c}"],
   "status.connecting": ["در حال اتصال…", "Connecting…"],
   "status.reaching": ["برقراری ارتباط با {n}", "Reaching {n}"],
+  "status.stalled": ["سرور جواب نمی‌دهد؛ خودش دوباره تلاش می‌کند", "The server isn't answering; retrying by itself"],
   "status.failed": ["اتصال برقرار نشد", "Couldn't connect"],
   "status.selected": ["سرور انتخابی: {n}", "Selected server: {n}"],
   "status.pick": ["یک سرور انتخاب کن", "Pick a server"],

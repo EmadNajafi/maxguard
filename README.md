@@ -28,9 +28,13 @@
 
 **UDP روی SSH (بازی و تماس صوتی/تصویری):** SSH خودش فقط TCP را رد می‌کند. اگر سرور [badvpn-udpgw](https://github.com/ambrop72/badvpn) دارد، پورتش را (معمولاً 7300، از فروشنده بپرس) در خانهٔ «پورت UDPGW» بنویس یا بعداً با دکمهٔ «ویرایش» کنار سرور عوض کن. در لینک: `?udpgw=7300`. برنامه UDP را در قالب پروتکل udpgw از داخل همان اتصال SSH به `127.0.0.1:<پورت>` روی سرور می‌فرستد (`app/src-tauri/src/udpgw.rs`).
 
+**پینگ بازی موقع دانلود:** SSH همه‌چیز را از یک اتصال رد می‌کند و دانلود جلوی بسته‌های کوچک را می‌گیرد. در ویندوز و حالت TUN، برنامه یک اتصال SSH دوم برای UDP و DNS می‌سازد (`app/src-tauri/src/second.rs`). اگر اکانت فقط یک اتصال هم‌زمان قبول کند، همه‌چیز از همان یکی رد می‌شود.
+
 ## ساختار
 - `app/src-tauri/src/links.rs`: تبدیل لینک‌های vless، vmess، trojan، ss، hy2، tuic و ssh به outbound
 - `app/src-tauri/src/udpgw.rs`: پل UDP روی SSH با badvpn-udpgw
+- `app/src-tauri/src/second.rs`: اتصال دوم SSH برای بازی، تماس و DNS
+- `app/src-tauri/src/health.rs`: تشخیص اتصالی که بی‌صدا قطع شده
 - `app/src-tauri/src/i18n.rs` و `app/src/i18n.ts`: پیام‌ها و متن‌های فارسی و انگلیسی
 - `app/src-tauri/src/xray.rs`: تبدیل لینک‌ها به outbound و کانفیگ Xray (Xray با SOCKS محلی پشت sing-box اجرا می‌شود؛ TUN، مسیریابی و DNS همچنان با sing-box است)
 - `app/src-tauri/src/config.rs`: ساخت کانفیگ sing-box (پراکسی سیستم یا TUN، ایران مستقیم، Fragment)

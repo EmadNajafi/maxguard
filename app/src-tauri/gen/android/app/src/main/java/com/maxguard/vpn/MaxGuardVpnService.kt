@@ -99,6 +99,9 @@ class MaxGuardVpnService : VpnService() {
                 misc:
                   task-stack-size: 81920
                   log-level: warn
+                  # Quiet connections wait for notifications: keep them an hour
+                  # (the default, 5 minutes, delays messages).
+                  tcp-read-write-timeout: 3600000
                 """.trimIndent() + "\n"
             )
             if (!TProxyService.TProxyStartService(cfg.absolutePath, fd.fd)) {

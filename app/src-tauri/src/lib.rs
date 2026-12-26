@@ -1,5 +1,6 @@
 #[macro_use]
 mod i18n;
+mod second;
 mod udpgw;
 #[cfg(target_os = "android")]
 mod android;
@@ -10,6 +11,7 @@ mod core;
 #[cfg(any(target_os = "android", test))]
 mod dnsrelay;
 mod geo;
+mod health;
 mod links;
 mod store;
 mod winsys;
@@ -60,7 +62,9 @@ pub struct App {
     core: Mutex<Option<core::Core>>,
     xray_core: Mutex<Option<core::Core>>,
     /// UDP-over-SSH bridge while connected to an SSH server with udpgw.
-    udpgw: Mutex<Option<udpgw::Bridge>>,
+    udpgw: Mutex<Option<Vec<udpgw::Bridge>>>,
+    /// SSH servers that turned out to allow only one login at a time.
+    one_login: Mutex<std::collections::HashSet<String>>,
     /// Core carrying the current connection: "sing-box" or "Xray".
     engine: Mutex<Option<String>>,
     phase: Mutex<Phase>,
@@ -82,6 +86,10 @@ pub struct App {
     connecting: tokio::sync::Mutex<()>,
     /// Times the core died shortly after (re)connecting.
     drops: AtomicU32,
+    /// Whether traffic really gets through (see health.rs).
+    health: Mutex<health::Health>,
+    /// When a stalled connection was last started again.
+    restarted: Mutex<Option<std::time::Instant>>,
     geodb: geo::GeoDb,
     /// Tray menu items: connect/disconnect, show, quit.
     #[cfg(desktop)]
@@ -94,6 +102,8 @@ pub struct App {
 #[derive(Serialize, Clone)]
 struct Snapshot {
     phase: Phase,
+    /// Connected, but the server stopped answering.
+    stalled: bool,
     error: Option<String>,
     selected: Option<String>,
     connected_id: Option<String>,
@@ -143,6 +153,7 @@ impl App {
     fn snapshot(&self) -> Snapshot {
         let s = self.store.lock().unwrap();
         Snapshot {
+            stalled: self.health.lock().unwrap().stalled,
             phase: self.phase.lock().unwrap().clone(),
             error: self.error.lock().unwrap().clone(),
             selected: s.selected.clone(),
@@ -430,7 +441,7 @@ async fn update_sub_inner(app: &AppHandle, sub_id: &str) -> Result<usize, String
                 taken.insert(o.id.clone());
                 p.id = o.id.clone();
                 p.delay = o.delay;
-                if o.country_src.as_deref() == Some("exit") || p.country.is_none() {
+                if matches!(o.country_src.as_deref(), Some("exit" | "manual")) || p.country.is_none() {
                     p.country = o.country.clone();
                     p.country_src = o.country_src.clone();
                 }
@@ -815,6 +826,8 @@ async fn do_connect(app: AppHandle) -> Result<(), String> {
     let st = app.state::<App>();
     let Some(run_id) = st.begin_run() else { return Ok(()) };
     st.drops.store(0, Ordering::SeqCst);
+    *st.health.lock().unwrap() = Default::default();
+    *st.restarted.lock().unwrap() = None;
     match connect_run(app.clone(), run_id, None).await {
         Err(e) if disconnect_run(&app, Some(run_id), Some(e.clone())) => {
             st.push_log(e.clone());
@@ -859,6 +872,234 @@ async fn reconnect(app: AppHandle, run_id: u64, port: u16, reason: String) {
     android::notify(&tr!("اتصال MaxGuard قطع شد", "MaxGuard disconnected"), &msg);
     #[cfg(desktop)]
     show_main(&app);
+}
+
+/// The connection is dead though the core runs (see health.rs): starts the
+/// cores again on the same port. The system proxy or the phone's VPN stays in
+/// place, and unlike `reconnect` this never gives up and lets traffic out
+/// directly: the server, or the network, may be back any time.
+async fn recover(app: AppHandle, run_id: u64, port: u16, reason: String) {
+    let st = app.state::<App>();
+    let run_id = {
+        let _g = st.conn.lock().unwrap();
+        if !st.is_current(run_id) {
+            return;
+        }
+        stop_cores(&st);
+        *st.phase.lock().unwrap() = Phase::Connecting;
+        st.generation.load(Ordering::SeqCst)
+    };
+    st.push_log(reason);
+    emit_snapshot(&app);
+    for wait in [0u64, 2, 5, 10].into_iter().chain(std::iter::repeat(30)) {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        if !st.is_current(run_id) || vpn_gone(&app, run_id) {
+            return;
+        }
+        match connect_run(app.clone(), run_id, Some(port)).await {
+            Ok(()) => return,
+            Err(e) => st.push_log(e),
+        }
+    }
+}
+
+/// SSH: moves games, calls and lookups to the second login (see second.rs) once
+/// it works beside the first, and back when it stops to. With a server that
+/// allows only one login everything stays on, or returns to, the first.
+fn spawn_second(app: AppHandle, run_id: u64, clash_port: u16, secret: String, mixed_port: u16, probe_port: u16, profile_id: String) {
+    use second::{Held, State};
+    /// Times one login may end while the other goes on.
+    const MAX_ENDED: u32 = 3;
+    tauri::async_runtime::spawn(async move {
+        let client = core::http();
+        let st = app.state::<App>();
+        let one_login = || {
+            st.one_login.lock().unwrap().insert(profile_id.clone());
+            tr!("این سرور SSH فقط یک اتصال هم‌زمان قبول می‌کند؛ همه‌چیز از همان یکی رد می‌شود", "This SSH server allows only one connection at a time; everything uses that one")
+        };
+        // Without an answer here nothing about the logins could be told later.
+        let Some(mut main) = Held::open(mixed_port).await else { return };
+        if !st.is_current(run_id) {
+            return;
+        }
+        let Some(mut fast) = Held::open(probe_port).await else {
+            if st.is_current(run_id) && main.state().await == State::Works {
+                st.push_log(one_login());
+            }
+            return;
+        };
+        // A server that allows one login ends the older or the newer one now.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (m, f) = tokio::join!(main.state(), fast.state());
+        if !st.is_current(run_id) {
+            return;
+        }
+        if m == State::Ended {
+            // The first one is back by itself, but would be ended again and
+            // again while the second is logged in.
+            return recover(app.clone(), run_id, mixed_port, one_login()).await;
+        }
+        if f != State::Works {
+            if m == State::Works {
+                st.push_log(one_login());
+            }
+            return;
+        }
+        if !second::switch(&client, clash_port, &secret, second::TAG).await {
+            return;
+        }
+        st.push_log(tr!("اتصال دوم SSH برای بازی، تماس و DNS برقرار شد", "Second SSH connection for games, calls and DNS is up"));
+        let (mut ended, mut first_ended) = (0, false);
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if !st.is_current(run_id) {
+                return;
+            }
+            let (m, f) = tokio::join!(main.state(), fast.state());
+            if !st.is_current(run_id) {
+                return;
+            }
+            if m == State::Works && f == State::Works {
+                continue;
+            }
+            if f != State::Works {
+                second::switch(&client, clash_port, &secret, "proxy").await;
+            }
+            // Both at once is the line, which spawn_health looks after.
+            if (m == State::Ended && f == State::Works) || (m == State::Works && f != State::Works) {
+                ended += 1;
+            }
+            first_ended |= m == State::Ended && f == State::Works;
+            if ended >= MAX_ENDED {
+                let why = one_login();
+                if first_ended {
+                    // Only new cores really log the second one out.
+                    return recover(app.clone(), run_id, mixed_port, why).await;
+                }
+                return st.push_log(why);
+            }
+            if m != State::Works {
+                loop {
+                    if !st.is_current(run_id) {
+                        return;
+                    }
+                    if let Some(h) = Held::open(mixed_port).await {
+                        main = h;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+            if f != State::Works {
+                match Held::open(probe_port).await {
+                    Some(h) if st.is_current(run_id) => {
+                        fast = h;
+                        second::switch(&client, clash_port, &secret, second::TAG).await;
+                    }
+                    // `fast` stays ended: tried again next time, until MAX_ENDED.
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+/// Watches whether traffic really gets through and calls `recover` when it
+/// stopped to. Data arriving through the proxy is proof enough; without it a
+/// small request (and a lookup, with `dns`) is tested, on a phone only while
+/// apps use the tunnel, so an idle phone isn't kept awake.
+fn spawn_health(app: AppHandle, run_id: u64, clash_port: u16, secret: String, mixed_port: u16, dns: bool) {
+    const TICK: Duration = Duration::from_secs(4);
+    tauri::async_runtime::spawn(async move {
+        let client = core::http();
+        let mut received = health::Received::default();
+        let mut last_ok: Option<std::time::Instant> = None;
+        let mut was_visible = ui_visible();
+        #[cfg(target_os = "android")]
+        let (mut net, mut packets) = android::link();
+        loop {
+            let before = std::time::SystemTime::now();
+            tokio::time::sleep(TICK).await;
+            let st = app.state::<App>();
+            if !st.is_current(run_id) {
+                return;
+            }
+            // The clock ran on much longer than the wait: back from sleep.
+            let mut now = before.elapsed().map_or(true, |e| e > TICK + Duration::from_secs(20));
+            let visible = ui_visible();
+            now |= visible && !was_visible;
+            was_visible = visible;
+            #[cfg(target_os = "android")]
+            {
+                let (n, p) = android::link();
+                if n == 0 {
+                    continue; // No network at all: nothing to test or repair.
+                }
+                if net != 0 && n != net {
+                    // Every connection belonged to the network before.
+                    let why = tr!("شبکهٔ گوشی عوض شد؛ اتصال دوباره برقرار می‌شود", "The phone's network changed; reconnecting");
+                    return recover(app.clone(), run_id, mixed_port, why).await;
+                }
+                net = n;
+                let used = p != packets;
+                packets = p;
+                if !used && !now {
+                    continue;
+                }
+            }
+            let every = Duration::from_secs(if cfg!(not(target_os = "android")) { 20 } else if visible { 8 } else { 30 });
+            let alive = core::connections(&client, clash_port, &secret).await.is_some_and(|v| received.grew(&v));
+            if !now && last_ok.is_some_and(|t| t.elapsed() < every) {
+                continue;
+            }
+            let http = !alive || !st.health.lock().unwrap().knows_http();
+            if !http && !dns {
+                last_ok = Some(std::time::Instant::now());
+                continue;
+            }
+            let mut bad = false;
+            for again in [false, true] {
+                if again {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let (h, d) = health::probe(mixed_port, http, dns).await;
+                if !st.is_current(run_id) {
+                    return;
+                }
+                bad = st.health.lock().unwrap().failed(h, d);
+                if !bad {
+                    break;
+                }
+                // A slow test while a download goes on is no reason to cut it.
+                if d != Some(false) && core::connections(&client, clash_port, &secret).await.is_some_and(|v| received.grew(&v)) {
+                    bad = false;
+                    break;
+                }
+            }
+            if !bad {
+                last_ok = Some(std::time::Instant::now());
+                if std::mem::take(&mut st.health.lock().unwrap().stalled) {
+                    emit_snapshot(&app);
+                }
+                continue;
+            }
+            last_ok = None;
+            let (restart, news) = {
+                let mut h = st.health.lock().unwrap();
+                let news = h.hopeless() && !std::mem::replace(&mut h.stalled, true);
+                let since = st.restarted.lock().unwrap().map(|t| t.elapsed());
+                (h.restart(since), news)
+            };
+            if restart {
+                *st.restarted.lock().unwrap() = Some(std::time::Instant::now());
+                let why = tr!("سرور جواب نمی‌دهد؛ اتصال دوباره برقرار می‌شود", "The server stopped answering; reconnecting");
+                return recover(app.clone(), run_id, mixed_port, why).await;
+            }
+            if news {
+                emit_snapshot(&app);
+            }
+        }
+    });
 }
 
 /// Android: when the user stopped the VPN from the notification or Android's
@@ -940,7 +1181,8 @@ async fn connect_run(app: AppHandle, run_id: u64, keep_port: Option<u16>) -> Res
         }
         xray::add_hosts(&mut xcfg, &hosts);
         std::fs::write(&xpath, serde_json::to_vec_pretty(&xcfg).unwrap()).map_err(|e| e.to_string())?;
-        if let Err(e) = xray::check(&st.xray_exe(), &xpath) {
+        let (xexe, xcheck) = (st.xray_exe(), xpath.clone());
+        if let Err(e) = core::bounded(move || xray::check(&xexe, &xcheck)).await {
             return Err(tr!("کانفیگ Xray این سرور معتبر نیست: {e}", "This server's Xray config is invalid: {e}"));
         }
         let logs_app = app.clone();
@@ -966,12 +1208,25 @@ async fn connect_run(app: AppHandle, run_id: u64, keep_port: Option<u16>) -> Res
     let secret = core::random_secret();
     let (geoip, geosite) = st.rule_paths();
     // SSH carries only TCP; with udpgw on the server, UDP goes through a local bridge.
-    let udpgw_ports = match profile.udpgw.filter(|_| !via_xray && profile.outbound["type"] == "ssh") {
+    let ssh = !via_xray && profile.outbound["type"] == "ssh";
+    // In proxy mode neither UDP nor lookups come through here.
+    let mut second = (ssh && settings.mode == Mode::Tun && !st.one_login.lock().unwrap().contains(&profile.id))
+        .then(|| second::Ports { probe: core::free_port(), bulk_udp: None });
+    let udpgw_ports = match profile.udpgw.filter(|_| ssh) {
         Some(gw_port) => {
-            let in_port = core::free_port();
-            let b = udpgw::start(in_port, gw_port).await.map_err(|e| format!("UDPGW: {e}"))?;
-            let ports = (in_port, b.port);
-            if !st.adopt(run_id, &st.udpgw, b) {
+            let start = || async move {
+                let in_port = core::free_port();
+                let b = udpgw::start(in_port, gw_port).await.map_err(|e| format!("UDPGW: {e}"))?;
+                Ok::<_, String>(((in_port, b.port), b))
+            };
+            let (ports, b) = start().await?;
+            let mut bridges = vec![b];
+            if let Some(s) = second.as_mut() {
+                let (bulk, b) = start().await?;
+                s.bulk_udp = Some(bulk);
+                bridges.push(b);
+            }
+            if !st.adopt(run_id, &st.udpgw, bridges) {
                 return Ok(());
             }
             st.push_log(format!("UDPGW: 127.0.0.1:{gw_port}"));
@@ -980,14 +1235,15 @@ async fn connect_run(app: AppHandle, run_id: u64, keep_port: Option<u16>) -> Res
         None => None,
     };
     #[allow(unused_mut)]
-    let mut cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray, udpgw_ports);
+    let mut cfg = config::build(&proxy_outbound, &settings, &RulePaths { geoip_ir: &geoip, geosite_ir: &geosite }, clash_port, &secret, via_xray, udpgw_ports, second);
     #[cfg(target_os = "android")]
     config::for_android(&mut cfg, android::dns_port().await?);
     let cfg_path = run.join("config.json");
     std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
 
     let exe = st.singbox();
-    if let Err(e) = core::check(&exe, &cfg_path, &run) {
+    let (cexe, ccfg, crun) = (exe.clone(), cfg_path.clone(), run.clone());
+    if let Err(e) = core::bounded(move || core::check(&cexe, &ccfg, &crun)).await {
         return Err(tr!("کانفیگ این سرور معتبر نیست: {e}", "This server's config is invalid: {e}"));
     }
 
@@ -1039,7 +1295,13 @@ async fn connect_run(app: AppHandle, run_id: u64, keep_port: Option<u16>) -> Res
     #[cfg(target_os = "android")]
     spawn_vpn_watch(app.clone(), run_id);
     spawn_stats(app.clone(), run_id, clash_port, secret.clone(), settings.mixed_port);
-    spawn_quality(app.clone(), run_id, clash_port, secret, settings.mixed_port);
+    spawn_quality(app.clone(), run_id, clash_port, secret.clone(), settings.mixed_port);
+    // In proxy mode Windows apps leave lookups to the server.
+    let dns = cfg!(target_os = "android") || settings.mode == Mode::Tun;
+    if let Some(s) = second {
+        spawn_second(app.clone(), run_id, clash_port, secret.clone(), settings.mixed_port, s.probe, profile.id.clone());
+    }
+    spawn_health(app.clone(), run_id, clash_port, secret, settings.mixed_port, dns);
     spawn_exit_lookup(app.clone(), run_id, profile.id.clone(), settings.mixed_port);
     Ok(())
 }
@@ -1693,6 +1955,7 @@ pub fn run() {
                 core: Mutex::new(None),
                 xray_core: Mutex::new(None),
                 udpgw: Mutex::new(None),
+                one_login: Mutex::new(Default::default()),
                 engine: Mutex::new(None),
                 phase: Mutex::new(Phase::Off),
                 error: Mutex::new(None),
@@ -1706,6 +1969,8 @@ pub fn run() {
                 conn: Mutex::new(()),
                 connecting: tokio::sync::Mutex::new(()),
                 drops: AtomicU32::new(0),
+                health: Mutex::new(Default::default()),
+                restarted: Mutex::new(None),
                 geodb,
                 #[cfg(desktop)]
                 tray_items: Mutex::new(vec![]),

@@ -227,6 +227,11 @@ pub async fn delay(client: &reqwest::Client, port: u16, secret: &str, tag: &str)
     v["delay"].as_u64().filter(|d| *d > 0).map(|d| d as u32)
 }
 
+/// One small request over a new connection through the local proxy.
+pub async fn request_once(port: u16) -> std::io::Result<()> {
+    RttProbe::open(port).await.map(|_| ())
+}
+
 /// Real round-trip time: one small request at a time over a connection that
 /// stays open through the local proxy, so connection setup isn't in the
 /// number — what games and calls feel. Unlike `delay`, which dials anew.
@@ -245,7 +250,7 @@ impl RttProbe {
 
     /// CONNECT through the proxy, then one untimed request so the server's own
     /// connection onward is set up too.
-    async fn open(port: u16) -> std::io::Result<tokio::net::TcpStream> {
+    pub async fn open(port: u16) -> std::io::Result<tokio::net::TcpStream> {
         use tokio::io::AsyncWriteExt;
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
         s.set_nodelay(true)?;
@@ -258,7 +263,7 @@ impl RttProbe {
         Ok(s)
     }
 
-    async fn request(s: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    pub async fn request(s: &mut tokio::net::TcpStream) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
         s.write_all(format!("HEAD /generate_204 HTTP/1.1\r\nHost: {RTT_HOST}\r\nConnection: keep-alive\r\n\r\n").as_bytes()).await?;
         read_head(s).await.map(|_| ())
@@ -322,6 +327,22 @@ mod rtt_tests {
         }
         println!("RTT {out:?}");
         assert!(out.iter().flatten().count() >= 10);
+    }
+}
+
+/// The core's list of open connections.
+pub async fn connections(client: &reqwest::Client, port: u16, secret: &str) -> Option<Value> {
+    let r = client.get(format!("http://127.0.0.1:{port}/connections")).bearer_auth(secret).timeout(Duration::from_secs(2)).send().await.ok()?;
+    r.json().await.ok()
+}
+
+/// Runs a config check off the async threads. One that hangs is given up on,
+/// so the user isn't left at "Connecting…".
+pub async fn bounded(check: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    match tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(check)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(tr!("هسته جواب نداد", "The core didn't respond")),
     }
 }
 
@@ -464,7 +485,7 @@ mod live_tests {
             let mixed = 22000 + i as u16;
             let s = Settings { mode: Mode::Proxy, mixed_port: mixed, bypass_iran: true, tls_fragment: frag, ..Default::default() };
             let clash = free_port();
-            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec", false, None);
+            let mut cfg = build(&p.outbound, &s, &rules, clash, "sec", false, None, None);
             // Our target is on localhost, which normally goes direct; force it through the proxy.
             cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
             let cpath = dir.join(format!("client{i}.json"));
@@ -529,7 +550,7 @@ mod live_tests {
                 let mixed = free_port();
                 let s = Settings { mode: Mode::Proxy, mixed_port: mixed, tls_fragment: frag, ..Default::default() };
                 let clash = free_port();
-                let mut cfg = build(&crate::xray::socks_outbound(socks), &s, &rules, clash, "sec", true, None);
+                let mut cfg = build(&crate::xray::socks_outbound(socks), &s, &rules, clash, "sec", true, None, None);
                 cfg["route"]["rules"].as_array_mut().unwrap().retain(|r| r.get("ip_is_private").is_none());
                 let cpath = dir.join(format!("sc{i}.json"));
                 std::fs::write(&cpath, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();

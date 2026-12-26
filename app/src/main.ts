@@ -35,7 +35,7 @@ interface IpInfo { ip: string; country?: string | null; city?: string | null; la
 interface Country { code: string; lat: number; lon: number; fa: string; }
 interface Snapshot {
   phase: Phase; error?: string | null; selected?: string | null; connected_id?: string | null;
-  connected_at?: number | null; profiles: Profile[]; subs: Sub[]; settings: Settings; elevated: boolean;
+  stalled?: boolean; connected_at?: number | null; profiles: Profile[]; subs: Sub[]; settings: Settings; elevated: boolean;
   home?: IpInfo | null; exit?: IpInfo | null; engine?: string | null; countries: Country[];
 }
 
@@ -415,11 +415,12 @@ function renderHome() {
   const sub = $("statusSub");
   title.className = "status-title";
   if (phase === "on") {
-    title.classList.add("on");
+    title.classList.add(snap.stalled ? "wait" : "on");
     const cc = snap.exit?.country ?? sel?.country;
     title.textContent = cc ? t("status.connectedTo", { c: countryName(cc) }) : t("status.connected");
     const nm = sel ? cleanName(sel.name) : "";
     sub.innerHTML = withFlag(`${nm} · ${sel?.protocol ?? ""} · ${MOBILE ? "VPN" : snap.settings.mode === "tun" ? t("mode.tun") : t("mode.proxy")}${snap.phase === "on" && snap.engine ? ` · ${snap.engine}` : ""}`, nm, sel?.country);
+    if (snap.stalled) sub.textContent = t("status.stalled");
   } else if (phase === "connecting") {
     title.classList.add("wait");
     title.textContent = t("status.connecting");

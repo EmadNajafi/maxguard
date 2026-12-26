@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Runtime, Wry};
@@ -105,6 +105,9 @@ pub fn stop() {
 /// Whether the app was on screen when the status was last read.
 static VISIBLE: AtomicBool = AtomicBool::new(true);
 
+static NETWORK: AtomicI64 = AtomicI64::new(0);
+static PACKETS: AtomicI64 = AtomicI64::new(0);
+
 pub fn visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
@@ -114,8 +117,17 @@ pub fn visible() -> bool {
 fn read_status() -> bool {
     let v: Value = bridge("status", None, &[]).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     VISIBLE.store(v["visible"].as_bool() != Some(false), Ordering::Relaxed);
+    NETWORK.store(v["net"].as_i64().unwrap_or(0), Ordering::Relaxed);
+    PACKETS.store(v["packets"].as_i64().unwrap_or(0), Ordering::Relaxed);
     use_dns(&v);
     v["running"].as_bool() == Some(true)
+}
+
+/// The phone's current network (0 when there is none; the VPN itself doesn't
+/// count) and how many packets apps sent into the tunnel so far.
+pub fn link() -> (i64, i64) {
+    read_status();
+    (NETWORK.load(Ordering::Relaxed), PACKETS.load(Ordering::Relaxed))
 }
 
 /// False once the user stopped the VPN from Android (notification, settings,

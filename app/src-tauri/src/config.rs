@@ -1,6 +1,7 @@
 //! Builds sing-box 1.14 configuration files.
 
 use serde::{Deserialize, Serialize};
+use crate::second;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -105,7 +106,9 @@ fn fragment_handshake(outbound: &mut Value) {
 /// `via_xray`: `outbound` is a SOCKS hop to a local Xray process.
 /// `udpgw`: for SSH with badvpn-udpgw, the local ports of the SOCKS inbound
 /// that leads back through SSH and of the udpgw bridge (see `udpgw.rs`).
-pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str, via_xray: bool, udpgw: Option<(u16, u16)>) -> Value {
+/// `second`: also log in to the SSH server a second time (see `second.rs`).
+#[allow(clippy::too_many_arguments)]
+pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16, secret: &str, via_xray: bool, udpgw: Option<(u16, u16)>, second: Option<second::Ports>) -> Value {
     let mut proxy = outbound.clone();
     proxy["tag"] = json!("proxy");
     // With Xray the TLS handshake happens inside Xray, which fragments it itself.
@@ -136,11 +139,24 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
     let mut dns_rules = vec![];
     let mut route_rules = vec![json!({"action": "sniff"}), json!({"protocol": "dns", "action": "hijack-dns"})];
     let mut outbounds = vec![proxy, json!({"type": "direct", "tag": "direct"})];
+    // Where lookups and UDP go.
+    let small = if second.is_some() { second::SWITCH } else { "proxy" };
+    if let Some(p) = second {
+        outbounds.extend(second::outbounds(&outbounds[0]));
+        inbounds.push(json!({"type": "mixed", "tag": "fast-in", "listen": "127.0.0.1", "listen_port": p.probe}));
+        route_rules.push(json!({"inbound": ["fast-in"], "outbound": second::TAG}));
+    }
+    let bulk_udp = second.and_then(|p| p.bulk_udp);
+    if let Some((in_port, bridge_port)) = bulk_udp {
+        inbounds.push(json!({"type": "socks", "tag": "udpgw-bulk-in", "listen": "127.0.0.1", "listen_port": in_port}));
+        route_rules.push(json!({"inbound": ["udpgw-bulk-in"], "outbound": "proxy"}));
+        outbounds.push(json!({"type": "socks", "tag": "udpgw-bulk", "server": "127.0.0.1", "server_port": bridge_port, "version": "5"}));
+    }
     if let Some((in_port, bridge_port)) = udpgw {
         // The bridge reaches udpgw (on the server's loopback) through SSH,
         // ahead of the rule that keeps private addresses direct.
         inbounds.push(json!({"type": "socks", "tag": "udpgw-in", "listen": "127.0.0.1", "listen_port": in_port}));
-        route_rules.push(json!({"inbound": ["udpgw-in"], "outbound": "proxy"}));
+        route_rules.push(json!({"inbound": ["udpgw-in"], "outbound": small}));
         outbounds.push(json!({"type": "socks", "tag": "udpgw", "server": "127.0.0.1", "server_port": bridge_port, "version": "5"}));
     }
     if via_xray && s.mode == Mode::Tun {
@@ -158,16 +174,22 @@ pub fn build(outbound: &Value, s: &Settings, rules: &RulePaths, clash_port: u16,
         route_rules.push(json!({"domain_suffix": [".ir"], "outbound": "direct"}));
         route_rules.push(json!({"rule_set": ["geoip-ir", "geosite-ir"], "outbound": "direct"}));
     }
+    if bulk_udp.is_some() {
+        // Videos over QUIC and torrents would crowd out what the second login is for.
+        route_rules.push(json!({"network": ["udp"], "port": [443], "outbound": "udpgw-bulk"}));
+        route_rules.push(json!({"network": ["udp"], "protocol": ["bittorrent"], "outbound": "udpgw-bulk"}));
+    }
     if udpgw.is_some() {
         // SSH carries only TCP: UDP that isn't sent direct goes through udpgw.
         route_rules.push(json!({"network": ["udp"], "outbound": "udpgw"}));
     }
 
     let mut cfg = json!({
-        "log": {"level": "info", "timestamp": true},
+        // "info" writes several lines for every connection apps make.
+        "log": {"level": "warn", "timestamp": true},
         "dns": {
             "servers": [
-                {"type": "https", "tag": "remote", "server": dns_ip, "detour": "proxy"},
+                {"type": "https", "tag": "remote", "server": dns_ip, "detour": small},
                 {"type": "local", "tag": "local"}
             ],
             "rules": dns_rules,
@@ -278,7 +300,7 @@ mod tests {
             let mixed = crate::core::free_port();
             let s = Settings { tls_fragment: fragment, bypass_iran: false, mixed_port: mixed, ..Default::default() };
             let (none, clash) = (PathBuf::new(), crate::core::free_port());
-            let cfg = build(&p.outbound, &s, &RulePaths { geoip_ir: &none, geosite_ir: &none }, clash, "x", false, None);
+            let cfg = build(&p.outbound, &s, &RulePaths { geoip_ir: &none, geosite_ir: &none }, clash, "x", false, None, None);
             let path = dir.join(format!("f{fragment}.json"));
             std::fs::write(&path, serde_json::to_vec(&cfg).unwrap()).unwrap();
             let _core = crate::core::spawn(&res().join("sing-box.exe"), &path, &dir, clash, "x".into(), |_| {}).unwrap();
@@ -327,7 +349,8 @@ mod tests {
             for mode in [Mode::Proxy, Mode::Tun] {
                 for frag in [false, true] {
                     let s = Settings { mode, tls_fragment: frag, ..Default::default() };
-                    let cfg = build(&p.outbound, &s, &rules, 19999, "x", false, p.udpgw.map(|_| (20001, 20002)));
+                    let second = (p.outbound["type"] == "ssh").then(|| second::Ports { probe: 20003, bulk_udp: p.udpgw.map(|_| (20004, 20005)) });
+                    let cfg = build(&p.outbound, &s, &rules, 19999, "x", false, p.udpgw.map(|_| (20001, 20002)), second);
                     let path = dir.join(format!("c{i}.json"));
                     std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
                     if let Err(e) = crate::core::check(&exe, &path, &dir) {
@@ -339,7 +362,7 @@ mod tests {
         // The Xray hop (SOCKS to local Xray) in both modes.
         for mode in [Mode::Proxy, Mode::Tun] {
             let s = Settings { mode, tls_fragment: true, ..Default::default() };
-            let cfg = build(&crate::xray::socks_outbound(20000), &s, &rules, 19999, "x", true, None);
+            let cfg = build(&crate::xray::socks_outbound(20000), &s, &rules, 19999, "x", true, None, None);
             let path = dir.join("cx.json");
             std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
             if let Err(e) = crate::core::check(&exe, &path, &dir) {

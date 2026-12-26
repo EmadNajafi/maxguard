@@ -16,14 +16,16 @@
 //! network byte order. A keepalive is a payload of just flags=KEEPALIVE and
 //! conid 0; the server drops clients that stay silent for about 20 seconds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 pub const DEFAULT_PORT: u16 = 7300;
 
@@ -92,14 +94,70 @@ async fn associate(mut ctl: TcpStream, upstream: u16, udpgw_port: u16, mut stop:
         }
     };
     ctl.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, bound[0], bound[1]]).await?;
-    let _ = up.set_nodelay(true);
-    let (mut up_r, mut up_w) = up.into_split();
 
     // Where replies go: the address sing-box sends from.
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-    let reader = {
+    let mut link = Some(Link::new(up, &udp, &client));
+    let mut dial: Option<JoinHandle<TcpStream>> = None;
+    let mut conids = Conids::default();
+    let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
+    let mut buf = vec![0u8; 65536];
+    let mut ctl_buf = [0u8; 64];
+    loop {
+        // The stream to udpgw ended. sing-box wouldn't start a new association
+        // for a game or call that goes on, so the stream is replaced instead;
+        // packets are lost until then, as UDP allows.
+        if link.is_none() && dial.is_none() {
+            dial = Some(tokio::spawn(redial(upstream, udpgw_port)));
+        }
+        let sent = tokio::select! {
+            // The association lives as long as its control connection.
+            n = ctl.read(&mut ctl_buf) => if matches!(n, Ok(n) if n > 0) { Ok(()) } else { break },
+            r = udp.recv_from(&mut buf) => {
+                let Ok((n, src)) = r else { continue };
+                let Some((dst, data)) = parse_socks_udp(&buf[..n]).await else { continue };
+                *client.lock().unwrap() = Some(src);
+                let packet = encode(conids.get(dst), dst, data);
+                match link.as_mut() {
+                    Some(l) => l.out.write_all(&packet).await,
+                    None => Ok(()),
+                }
+            }
+            _ = keepalive.tick() => match link.as_mut() {
+                Some(l) => l.out.write_all(&[3, 0, FLAG_KEEPALIVE, 0, 0]).await,
+                None => Ok(()),
+            },
+            _ = async { (&mut link.as_mut().unwrap().replies).await }, if link.is_some() => Err(io::ErrorKind::UnexpectedEof.into()),
+            up = async { dial.as_mut().unwrap().await }, if dial.is_some() => {
+                dial = None;
+                link = up.ok().map(|up| Link::new(up, &udp, &client));
+                Ok(())
+            }
+            _ = stop.changed() => break,
+        };
+        if sent.is_err() {
+            link = None;
+        }
+    }
+    if let Some(d) = dial {
+        d.abort();
+    }
+    Ok(())
+}
+
+/// The stream to udpgw: packets go out through `out`, a task passes on what
+/// comes back.
+struct Link {
+    out: OwnedWriteHalf,
+    replies: JoinHandle<()>,
+}
+
+impl Link {
+    fn new(up: TcpStream, udp: &Arc<UdpSocket>, client: &Arc<Mutex<Option<SocketAddr>>>) -> Link {
+        let _ = up.set_nodelay(true);
+        let (mut up_r, out) = up.into_split();
         let (udp, client) = (udp.clone(), client.clone());
-        tokio::spawn(async move {
+        let replies = tokio::spawn(async move {
             while let Ok(pkt) = read_frame(&mut up_r).await {
                 let Some((from, data)) = decode(&pkt) else { continue };
                 let to = *client.lock().unwrap();
@@ -107,37 +165,53 @@ async fn associate(mut ctl: TcpStream, upstream: u16, udpgw_port: u16, mut stop:
                     let _ = udp.send_to(&socks_udp_packet(from, data), to).await;
                 }
             }
-        })
-    };
+        });
+        Link { out, replies }
+    }
+}
 
-    let mut conids: HashMap<SocketAddr, u16> = HashMap::new();
-    let mut next_conid: u16 = 0;
-    let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
-    let mut buf = vec![0u8; 65536];
-    let mut ctl_buf = [0u8; 64];
-    let result = loop {
-        tokio::select! {
-            // The association lives as long as its control connection.
-            n = ctl.read(&mut ctl_buf) => if !matches!(n, Ok(n) if n > 0) { break Ok(()) },
-            r = udp.recv_from(&mut buf) => {
-                let Ok((n, src)) = r else { continue };
-                let Some((dst, data)) = parse_socks_udp(&buf[..n]).await else { continue };
-                *client.lock().unwrap() = Some(src);
-                let conid = *conids.entry(dst).or_insert_with(|| {
-                    let c = next_conid;
-                    next_conid = next_conid.wrapping_add(1);
-                    c
-                });
-                if let Err(e) = up_w.write_all(&encode(conid, dst, data)).await { break Err(e) }
-            }
-            _ = keepalive.tick() => {
-                if let Err(e) = up_w.write_all(&[3, 0, FLAG_KEEPALIVE, 0, 0]).await { break Err(e) }
-            }
-            _ = stop.changed() => break Ok(()),
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.replies.abort();
+    }
+}
+
+/// Opens a new stream to udpgw, trying until it works.
+async fn redial(upstream: u16, udpgw_port: u16) -> TcpStream {
+    let mut wait = Duration::from_millis(200);
+    loop {
+        tokio::time::sleep(wait).await;
+        if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), socks_connect(upstream, udpgw_port)).await {
+            return s;
         }
-    };
-    reader.abort();
-    result
+        wait = (wait * 3).min(Duration::from_secs(5));
+    }
+}
+
+/// Numbers for the destinations of one association. The oldest is given up for
+/// a new one, so a number never stands for two of them.
+#[derive(Default)]
+struct Conids {
+    ids: HashMap<SocketAddr, u16>,
+    used: VecDeque<SocketAddr>,
+}
+
+impl Conids {
+    const MAX: usize = 1024;
+
+    fn get(&mut self, dst: SocketAddr) -> u16 {
+        if let Some(id) = self.ids.get(&dst) {
+            return *id;
+        }
+        let id = if self.used.len() < Self::MAX {
+            self.used.len() as u16
+        } else {
+            self.used.pop_front().and_then(|old| self.ids.remove(&old)).unwrap_or(0)
+        };
+        self.used.push_back(dst);
+        self.ids.insert(dst, id);
+        id
+    }
 }
 
 /// Opens a TCP stream to `127.0.0.1:port` as seen from the SSH server.
@@ -267,6 +341,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conids_stay_unique() {
+        let mut c = Conids::default();
+        let dst = |i: u32| SocketAddr::new(Ipv4Addr::from(i).into(), 53);
+        assert_eq!((c.get(dst(1)), c.get(dst(2)), c.get(dst(1))), (0, 1, 0));
+        for i in 0..70_000 {
+            c.get(dst(i));
+        }
+        let ids: std::collections::HashSet<u16> = c.ids.values().copied().collect();
+        assert_eq!((ids.len(), c.ids.len(), c.used.len()), (Conids::MAX, Conids::MAX, Conids::MAX));
+    }
+
+    #[test]
     fn udpgw_framing() {
         let dst: SocketAddr = "1.2.3.4:5353".parse().unwrap();
         let f = encode(0x0102, dst, b"hi");
@@ -290,6 +376,54 @@ mod tests {
         let pkt = socks_udp_packet(src, b"abc");
         let (dst, data) = rt.block_on(parse_socks_udp(&pkt)).unwrap();
         assert_eq!((dst, data), (src, &b"abc"[..]));
+    }
+
+    /// A game goes on when the stream to udpgw is replaced, over the same association.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn association_outlives_the_stream() {
+        // Stands for the SSH tunnel and udpgw: answers one packet per stream, then ends it.
+        let gw = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_port = gw.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = gw.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut hello = [0u8; 3];
+                    s.read_exact(&mut hello).await.unwrap();
+                    s.write_all(&[5, 0]).await.unwrap();
+                    let mut req = [0u8; 10];
+                    s.read_exact(&mut req).await.unwrap();
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    while let Ok(p) = read_frame(&mut s).await {
+                        if p[0] & FLAG_KEEPALIVE == 0 {
+                            let mut out = (p.len() as u16).to_le_bytes().to_vec();
+                            out.extend_from_slice(&p);
+                            s.write_all(&out).await.unwrap();
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let bridge = start(gw_port, 7300).await.unwrap();
+        let mut ctl = TcpStream::connect(("127.0.0.1", bridge.port)).await.unwrap();
+        ctl.write_all(&[5, 1, 0]).await.unwrap();
+        let mut r = [0u8; 2];
+        ctl.read_exact(&mut r).await.unwrap();
+        ctl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        let mut rep = [0u8; 10];
+        ctl.read_exact(&mut rep).await.unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.connect(("127.0.0.1", u16::from_be_bytes([rep[8], rep[9]]))).await.unwrap();
+        let mut answered = 0;
+        for i in 0..40u8 {
+            udp.send(&socks_udp_packet("9.9.9.9:9000".parse().unwrap(), &[i])).await.unwrap();
+            let mut b = [0u8; 100];
+            if tokio::time::timeout(Duration::from_millis(100), udp.recv(&mut b)).await.is_ok() {
+                answered += 1;
+            }
+        }
+        assert!(answered >= 3, "only {answered} answers");
     }
 
     /// End-to-end against a real udpgw. Run with
